@@ -410,17 +410,24 @@ function deriveState(monthStr) {
       }) : [];
   const debts = data.debts.map((d) => {
     let bal = d.openingCents || 0;
+    let receivedCents = 0;
     let historicalPaymentsCents = 0;
     for (const m of data.movements) {
       if (m.debtId !== d.id) continue;
       const historical = !m.affectsBalance && m.type !== "cashback_pending";
-      if (m.type === "loan_received" && (m.affectsBalance || historical)) bal += m.amountCents;
+      if (m.type === "loan_received" && (m.affectsBalance || historical)) {
+        bal += m.amountCents;
+        receivedCents += m.amountCents;
+      }
       if (m.type === "loan_payment") {
         bal -= m.amountCents;
         if (historical) historicalPaymentsCents += m.amountCents;
       }
     }
-    const settled = d.status === "settled" || (d.balanceCents||0) <= 0;
+    // El monto actual (openingCents) manda en activos: un balanceCents
+    // ausente/cero de registros viejos nunca convierte un activo en saldado.
+    const basisCents = Math.max(d.originalCents || 0, d.openingCents || 0, receivedCents);
+    const settled = d.status === "settled" || (bal <= 0 && basisCents > 0);
     return { ...d, status: settled ? "settled" : "active", historicalPaymentsCents,
       balanceCents: settled ? 0 : Math.max(0, bal) };
   });
@@ -2199,7 +2206,7 @@ function tesoroHtml(data) {
     ${data.debts.length === 0 ? `<p class="empty">Sin préstamos.</p>` : ""}
     <div class="grid-gap">
       ${[...data.debts].sort((a,b)=>(a.status==="settled")-(b.status==="settled")).map((d) => {
-        const settled = d.status === "settled" || (d.balanceCents||0) <= 0;
+        const settled = d.status === "settled";
         return `<div class="cat">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:.5rem">
           <div style="min-width:0"><p class="bold">${icon("loan", 20)} ${esc(d.name)}${d.creditor ? ` · ${esc(d.creditor)}` : ""}</p>
