@@ -14,9 +14,15 @@ Funciona sin internet tras la primera carga; sincroniza al volver la conexión.
 1. Crea un repo público nuevo llamado exactamente `pocima` en la cuenta
    `Anyelina-Guillermo` de GitHub. Si ese nombre no estuviera disponible,
    prueba en este orden: `mipocima`, `pocima-app` (la URL cambia igual).
-2. Sube **el contenido** de esta carpeta a la raíz del repo (no la carpeta):
-   `index.html`, `app.js`, `app.css`, `manifest.webmanifest`, `sw.js`,
-   `firebase-config.js`, `firestore.rules`, los iconos y este README.
+2. Sube a la raíz del repo (no la carpeta) estos archivos:
+   `index.html`, `app.js`, `app.css`, `pocima-icons.js`,
+   `manifest.webmanifest`, `sw.js`, `firebase-config.js`,
+   `firestore.rules`, `firebase.json`, `.nojekyll`, `.gitignore`,
+   `icon-192.png`, `icon-512.png`, `icon-maskable-512.png`,
+   `apple-touch-icon.png`, `fonts/OFL.txt` y este README.
+   Poppins ya va embebida en `app.css` (los `fonts/*.woff2` no hacen
+   falta en el repo). No subas la subcarpeta `pocima-pwa/` si aparece
+   dentro de esta carpeta: es una copia vieja.
 3. En el repo: **Settings → Pages → Build and deployment → Deploy from a
    branch → `main` / `(root)` → Save**.
 4. La app queda en **https://anyelina-guillermo.github.io/pocima/**
