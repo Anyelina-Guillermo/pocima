@@ -409,13 +409,20 @@ function deriveState(monthStr) {
         return occ ? [{ r, amountCents: occ.amountCents }] : [];
       }) : [];
   const debts = data.debts.map((d) => {
-    let bal = d.openingCents;
+    let bal = d.openingCents || 0;
+    let historicalPaymentsCents = 0;
     for (const m of data.movements) {
-      if (!m.affectsBalance || m.debtId !== d.id) continue;
-      if (m.type === "loan_received") bal += m.amountCents;
-      if (m.type === "loan_payment") bal -= m.amountCents;
+      if (m.debtId !== d.id) continue;
+      const historical = !m.affectsBalance && m.type !== "cashback_pending";
+      if (m.type === "loan_received" && (m.affectsBalance || historical)) bal += m.amountCents;
+      if (m.type === "loan_payment") {
+        bal -= m.amountCents;
+        if (historical) historicalPaymentsCents += m.amountCents;
+      }
     }
-    return { ...d, balanceCents: bal };
+    const settled = d.status === "settled";
+    return { ...d, status: settled ? "settled" : "active", historicalPaymentsCents,
+      balanceCents: settled ? 0 : Math.max(0, bal) };
   });
   const goals = data.goals.map((g) => {
     let current = g.currentCents;
@@ -444,6 +451,7 @@ function deriveState(monthStr) {
       projectedPendingCount: projected.length,
       projectedIncomeCents: projectedIncome.reduce((s, p) => s + p.amountCents, 0),
       projectedIncomeCount: projectedIncome.length,
+      activeDebtCents: debts.filter((d) => d.status !== "settled").reduce((s, d) => s + Math.max(0, d.balanceCents), 0),
       leftCents: liquidDopCents - pendingCents,
       liquidDopCents, investedDopCents, creditDebtDopCents, creditAvailableDopCents,
     },
@@ -530,7 +538,12 @@ function assertOriginCovers(type, amountCents, commissionCents, src, replacing) 
 function saveMovement(args) {
   const values = { ...args };
   if (values.amountCents <= 0) throw new Error("Pon un monto mayor que cero.");
-  if (!values.accountId && !values.toAccountId) throw new Error("Elige la cuenta.");
+  const historicalLoan = Boolean(values.historical) && ["loan_received", "loan_payment"].includes(values.type);
+  if (historicalLoan) {
+    values.accountId = null; values.toAccountId = null; values.commissionCents = 0;
+    values.currency = values.currency || "DOP";
+  }
+  if (!historicalLoan && !values.accountId && !values.toAccountId) throw new Error("Elige la cuenta.");
   if (["transfer", "card_payment"].includes(values.type) && values.accountId && values.accountId === values.toAccountId) {
     throw new Error("Origen y destino son la misma cuenta.");
   }
@@ -554,11 +567,11 @@ function saveMovement(args) {
   }
   const existing = values.id ? tables.movements.find((m) => m.id === values.id && !m._del) : null;
   if (values.id && !existing) throw new Error("Ese movimiento ya no existe.");
-  assertOriginCovers(values.type, values.amountCents, values.commissionCents, srcAcc, existing || undefined);
+  if (!historicalLoan) assertOriginCovers(values.type, values.amountCents, values.commissionCents, srcAcc, existing || undefined);
   const { id, clientRef, ...rest } = values;
   if (existing) {
-    const affects = values.type === "cashback_pending" ? 0
-      : existing.type === "cashback_pending" ? 1 : existing.affectsBalance;
+    const affects = historicalLoan || values.type === "cashback_pending" ? 0
+      : existing.type === "cashback_pending" || !existing.affectsBalance ? 1 : existing.affectsBalance;
     const oldEffects = accRows
       .filter((a) => a.id === existing.accountId || a.id === existing.toAccountId)
       .map((acc) => [acc.id, -movementEffect(acc, existing)]);
@@ -574,7 +587,7 @@ function saveMovement(args) {
   const row = {
     id: nextId("movements"), ...rest, source: "manual", confirmedBank: 0,
     bankRef: clientRef ? `client:${clientRef}` : "",
-    affectsBalance: values.type === "cashback_pending" ? 0 : 1,
+    affectsBalance: historicalLoan || values.type === "cashback_pending" ? 0 : 1,
     createdAt: new Date().toISOString(), _del: 0,
   };
   tables.movements.push(row);
@@ -798,11 +811,11 @@ function saveDebt(args) {
     if (!row) throw new Error("Esa deuda ya no existe.");
     let delta = 0;
     for (const m of visible("movements")) {
-      if (!m.affectsBalance || m.debtId !== id) continue;
+      if (m.debtId !== id) continue;
       if (m.type === "loan_received") delta += m.amountCents;
       if (m.type === "loan_payment") delta -= m.amountCents;
     }
-    values.openingCents = values.openingCents - delta;
+    values.openingCents = values.status === "settled" ? 0 : values.openingCents - delta;
     Object.assign(row, values);
     markChanged("debts", row);
     return id;
@@ -2182,19 +2195,30 @@ function tesoroHtml(data) {
       }).join("")}
     </div>
     <h3 class="section-head" style="justify-content:flex-start">${icon("loan", 20)} Préstamos</h3>
+    ${data.debts.length ? `<p class="small bold">Deuda activa: ${fmt(data.summary.activeDebtCents)}</p>` : ""}
     ${data.debts.length === 0 ? `<p class="empty">Sin préstamos.</p>` : ""}
     <div class="grid-gap">
-      ${data.debts.map((d) => `<div class="cat">
-        <div style="display:flex;align-items:flex-start;justify-content:space-between">
-          <div><p class="bold">${icon("loan", 20)} ${esc(d.name)}${d.creditor ? ` · ${esc(d.creditor)}` : ""}</p>
-          <p style="font-size:1.5rem;font-weight:800" class="red">${fmt(d.balanceCents, d.currency)}</p></div>
+      ${[...data.debts].sort((a,b)=>(a.status==="settled")-(b.status==="settled")).map((d) => {
+        const settled = d.status === "settled";
+        const diff = (d.historicalPaidCents||0) - (d.originalCents||0);
+        const abonos = data.movements.filter((m)=>m.debtId===d.id && m.type==="loan_payment" && !m.affectsBalance);
+        return `<div class="cat">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:.5rem">
+          <div style="min-width:0"><p class="bold">${icon("loan", 20)} ${esc(d.name)}${d.creditor ? ` · ${esc(d.creditor)}` : ""}</p>
+          <p style="font-size:1.5rem;font-weight:800" class="${settled ? "green" : "red"}">${settled ? "Saldado" : fmt(d.balanceCents, d.currency)}</p>
+          ${settled ? `<p class="small">Original ${fmt(d.originalCents||0, d.currency)} · pagado/reconocido ${fmt(d.historicalPaidCents||0, d.currency)}${diff ? ` · diferencia ${diff>0?"+":"−"}${fmt(Math.abs(diff), d.currency)}` : ""}</p>
+          <p class="small dim">${d.closedDate ? `Cierre ${esc(d.closedDate)} · ` : ""}${esc(d.historicalMethod || "Histórico")}</p>` : ""}
+          ${d.note ? `<p class="small dim">${esc(d.note)}</p>` : ""}
+          ${abonos.length ? `<p class="small dim">Abonos históricos: ${abonos.map((m)=>`${esc(m.date)} ${fmt(m.amountCents, m.currency)}`).join(" · ")}</p>` : ""}
+          </div>
           <div style="display:flex;gap:.25rem">
             <button type="button" class="icon-btn soft" aria-label="Editar ${esc(d.name)}" data-action="edit-debt" data-id="${d.id}">${icon("pencil", 14)}</button>
             ${deleteBtnHtml("debts", d.id, `Eliminar ${d.name}`)}
           </div>
         </div>
-        <button type="button" class="btn-gold btn-block" style="margin-top:.5rem" data-action="pay-debt" data-id="${d.id}">Registrar pago</button>
-      </div>`).join("")}
+        ${settled ? "" : `<button type="button" class="btn-gold btn-block" style="margin-top:.5rem" data-action="pay-debt" data-id="${d.id}">Registrar pago</button>`}
+        <button type="button" class="btn-soft btn-block" style="margin-top:.5rem" data-action="pay-debt-historical" data-id="${d.id}">Abono histórico ya pagado</button>
+      </div>`;}).join("")}
     </div>
   </section>`;
 }
@@ -2290,9 +2314,9 @@ function openMovementForm(preset = {}) {
         ${field("Comisión", `<input class="input" name="commission" aria-label="Comisión" inputmode="decimal" placeholder="0.00" value="${esc(draft?.commission ?? (p.commissionCents ? toInput(p.commissionCents) : ""))}">`)}
       </div>
       <div id="mov-commission-note"></div>
-      ${field(type === "card_payment" ? "Sale de (tu cuenta)" : needsDest ? "Sale de" : "Cuenta",
+      <div id="mov-account-wrap">${field(type === "card_payment" ? "Sale de (tu cuenta)" : needsDest ? "Sale de" : "Cuenta",
         `<select class="input" name="accountId" aria-label="Cuenta origen" id="mov-account">
-          <option value="">Elige…</option>${accountOptions(data, draft?.accountId ?? p.accountId)}</select>`)}
+          <option value="">Elige…</option>${accountOptions(data, draft?.accountId ?? p.accountId)}</select>`)}</div>
       <div id="mov-dest-wrap" class="${needsDest ? "" : "hidden"}">
         ${field(type === "card_payment" ? "Tarjeta que pagas" : "Entra a",
           `<select class="input" name="toAccountId" aria-label="Cuenta destino" id="mov-to">
@@ -2302,6 +2326,12 @@ function openMovementForm(preset = {}) {
         ${field("Préstamo/deuda", `<select class="input" name="debtId" aria-label="Préstamo">
           <option value="">Elige…</option>
           ${data.debts.map((d) => `<option value="${d.id}" ${String(draft?.debtId ?? p.debtId ?? "") === String(d.id) ? "selected" : ""}>${esc(d.name)} · ${fmt(d.balanceCents)}</option>`).join("")}</select>`)}
+      </div>
+      <div id="mov-historical-wrap" class="${["loan_received", "loan_payment"].includes(type) ? "" : "hidden"}">
+        <label class="field"><span>Histórico</span>
+          <span style="display:flex;gap:.5rem;align-items:center"><input type="checkbox" name="historical" id="mov-historical" ${p.historical || (p.id && !p.affectsBalance && ["loan_received","loan_payment"].includes(type)) ? "checked" : ""}>
+          Ya ocurrió antes · no toca cuentas ni saldos de hoy</span></label>
+        <p class="note-box">Sin cuenta obligatoria. No cuenta como gasto/ingreso de hoy; solo baja el préstamo.</p>
       </div>
       ${field("Categoría", `<select class="input" name="categoryId" aria-label="Categoría">
         <option value="">Sin categoría</option>
@@ -2346,6 +2376,10 @@ function openMovementForm(preset = {}) {
     $("#mov-commission-note").innerHTML = html;
     $("#mov-dest-wrap").classList.toggle("hidden", !["transfer", "card_payment"].includes(t));
     $("#mov-debt-wrap").classList.toggle("hidden", !["loan_received", "loan_payment"].includes(t));
+    const hist = ["loan_received", "loan_payment"].includes(t) && form.elements.historical?.checked;
+    $("#mov-historical-wrap")?.classList.toggle("hidden", !["loan_received", "loan_payment"].includes(t));
+    $("#mov-account-wrap")?.classList.toggle("hidden", Boolean(hist));
+    if (hist) { form.elements.commission.value = ""; $("#mov-commission-note").innerHTML = `<p class="note-box">Histórico: no sale de ninguna cuenta de hoy.</p>`; }
   };
   form.addEventListener("input", (e) => {
     if (e.target.name === "commission") commissionTouched = true;
@@ -2374,7 +2408,8 @@ function openMovementForm(preset = {}) {
       el.classList.remove("hidden");
     };
     if (amountCents <= 0) return err("Pon un monto mayor que cero.");
-    if (!accountId) return err(typeVal === "card_payment" ? "Elige de qué cuenta sale el pago." : "Elige la cuenta.");
+    const historical = ["loan_received", "loan_payment"].includes(typeVal) && Boolean(fd.get("historical"));
+    if (!historical && !accountId) return err(typeVal === "card_payment" ? "Elige de qué cuenta sale el pago." : "Elige la cuenta.");
     if (["transfer", "card_payment"].includes(typeVal) && !toAccountId && !p.goalId) return err("Elige la cuenta destino.");
     if (accountId && accountId === toAccountId) return err("Origen y destino son la misma cuenta.");
     if (!fd.get("date")) return err("Pon la fecha.");
@@ -2382,10 +2417,10 @@ function openMovementForm(preset = {}) {
     try {
       saveMovement({
         id: p.id || undefined, date: fd.get("date"), type: typeVal, amountCents,
-        commissionCents: toCents(fd.get("commission")),
+        commissionCents: historical ? 0 : toCents(fd.get("commission")),
         clientRef: p.bankRef?.startsWith("client:") ? p.bankRef.slice(7)
           : `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-        accountId, toAccountId,
+        accountId: historical ? null : accountId, toAccountId: historical ? null : toAccountId, historical,
         categoryId: fd.get("categoryId") ? Number(fd.get("categoryId")) : null,
         debtId: fd.get("debtId") ? Number(fd.get("debtId")) : null,
         goalId: p.goalId ?? null,
@@ -2689,30 +2724,59 @@ function openRecurrentForm(recurrent) {
 
 function openDebtForm(debt) {
   const d = debt;
+  const settled = d?.status === "settled";
   openSheet(d ? `Editar ${d.name}` : "Nuevo préstamo/deuda", "loan", `
     <form id="debt-form" class="form" novalidate>
-      ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la deuda" maxlength="60" placeholder="Ej. préstamo familiar" value="${esc(d?.name ?? "")}">`)}
-      ${field("A quién le debes", `<input class="input" name="creditor" aria-label="Acreedor" maxlength="60" value="${esc(d?.creditor ?? "")}">`)}
-      ${field("Monto que debes", `<input class="input" name="opening" aria-label="Monto de la deuda" inputmode="decimal" value="${d ? toInput(d.balanceCents) : ""}">`)}
-      ${field("Nota", `<input class="input" name="note" aria-label="Nota de la deuda" maxlength="200" value="${esc(d?.note ?? "")}">`)}
+      ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la deuda" maxlength="60" placeholder="Ej. préstamo tío" value="${esc(d?.name ?? "")}">`)}
+      ${field("Acreedor", `<input class="input" name="creditor" aria-label="Acreedor" maxlength="60" placeholder="Ej. tío" value="${esc(d?.creditor ?? "")}">`)}
+      ${field("Estado", `<select class="input" name="status" id="debt-status" aria-label="Estado del préstamo">
+        <option value="active" ${!settled ? "selected" : ""}>Activo · todavía debo</option>
+        <option value="settled" ${settled ? "selected" : ""}>Ya saldado · histórico</option></select>`)}
+      <div id="debt-active-wrap" class="${settled ? "hidden" : ""}">
+        ${field("Monto que debes hoy", `<input class="input" name="opening" aria-label="Monto de la deuda" inputmode="decimal" value="${d && !settled ? toInput(d.balanceCents) : ""}">`)}
+      </div>
+      <div id="debt-settled-wrap" class="${settled ? "" : "hidden"}">
+        <p class="note-box">Histórico: no pide cuenta y no descuenta tus saldos de hoy. Saldo queda en RD$0.</p>
+        <div class="cols2">
+          ${field("Deuda original", `<input class="input" name="original" aria-label="Deuda original" inputmode="decimal" value="${d?.originalCents ? toInput(d.originalCents) : ""}">`)}
+          ${field("Total pagado / reconocido", `<input class="input" name="historicalPaid" aria-label="Total pagado o reconocido" inputmode="decimal" value="${d?.historicalPaidCents ? toInput(d.historicalPaidCents) : ""}">`)}
+        </div>
+        <p class="small bold" id="debt-diff"></p>
+        <div class="cols2">
+          ${field("Fecha de cierre", `<input class="input" type="date" name="closedDate" aria-label="Fecha de cierre" value="${esc(d?.closedDate ?? "")}">`)}
+          ${field("Forma histórica", `<select class="input" name="historicalMethod" aria-label="Forma histórica">
+            ${["Efectivo mensual","Efectivo","Transferencia","Otro"].map((x)=>`<option ${d?.historicalMethod===x?"selected":""}>${x}</option>`).join("")}</select>`)}
+        </div>
+      </div>
+      ${field("Nota (opcional)", `<input class="input" name="note" aria-label="Nota de la deuda" maxlength="300" placeholder="Ej. diferencia por sueldo/doble sueldo no pagado" value="${esc(d?.note ?? "")}">`)}
       <p id="debt-error" role="alert" class="small bold red hidden"></p>
       <button type="submit" class="btn-gold">Guardar</button>
     </form>`);
-  $("#debt-form").addEventListener("submit", (e) => {
+  const form = $("#debt-form");
+  const syncDebtForm = () => {
+    const isSettled = form.elements.status.value === "settled";
+    $("#debt-active-wrap").classList.toggle("hidden", isSettled);
+    $("#debt-settled-wrap").classList.toggle("hidden", !isSettled);
+    const diff = toCents(form.elements.historicalPaid.value) - toCents(form.elements.original.value);
+    $("#debt-diff").textContent = diff ? `Diferencia / compensación: ${diff > 0 ? "+" : "−"}${fmt(Math.abs(diff))}` : "";
+  };
+  form.addEventListener("input", syncDebtForm); syncDebtForm();
+  form.addEventListener("submit", (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    if (!String(fd.get("name")).trim()) {
-      const el = $("#debt-error");
-      el.textContent = "Ponle un nombre.";
-      el.classList.remove("hidden");
-      return;
-    }
+    const fd = new FormData(form);
+    const err = (msg) => { const el = $("#debt-error"); el.textContent = msg; el.classList.remove("hidden"); };
+    if (!String(fd.get("name")).trim()) return err("Ponle un nombre.");
+    const status = fd.get("status");
+    if (status === "settled" && toCents(fd.get("original")) <= 0) return err("Pon la deuda original.");
     saveDebt({
       id: d?.id, name: String(fd.get("name")).trim(), creditor: String(fd.get("creditor") || "").trim(),
-      openingCents: toCents(fd.get("opening")), currency: "DOP", note: String(fd.get("note") || "").trim(),
+      status, openingCents: status === "settled" ? 0 : toCents(fd.get("opening")),
+      originalCents: toCents(fd.get("original")), historicalPaidCents: toCents(fd.get("historicalPaid")),
+      closedDate: String(fd.get("closedDate") || ""), historicalMethod: String(fd.get("historicalMethod") || ""),
+      currency: "DOP", note: String(fd.get("note") || "").trim(),
     });
     sheetHtml = "";
-    setNotice("Préstamo guardado");
+    setNotice(status === "settled" ? "Préstamo saldado guardado" : "Préstamo guardado");
     render();
   });
 }
@@ -3082,6 +3146,11 @@ document.addEventListener("click", async (e) => {
       case "pay-card": {
         const a = data.accounts.find((x) => x.id === Number(btn.dataset.id));
         openMovementForm({ type: "card_payment", toAccountId: Number(btn.dataset.id), concept: a ? `Pago ${a.name}` : "" });
+        break;
+      }
+      case "pay-debt-historical": {
+        const d = data.debts.find((x) => x.id === Number(btn.dataset.id));
+        openMovementForm({ type: "loan_payment", debtId: Number(btn.dataset.id), historical: true, concept: d ? `Abono histórico ${d.name}` : "" });
         break;
       }
       case "pay-debt": {
