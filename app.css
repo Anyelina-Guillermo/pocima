@@ -292,3 +292,102 @@ nav.tabs button[aria-current="true"] .pill{background:var(--pink)}
 .welcome img{width:96px;height:96px;border-radius:24px}
 .hidden{display:none!important}
 .mt{margin-top:1rem}.mt2{margin-top:1.5rem}.mb{margin-bottom:.75rem}
+
+/* ==========================================================================
+   Responsive completo (2026-12-31, captura Brave Android de Anyelina).
+   Causa del margen muerto: rejillas con columnas 1fr cuyo mínimo automático
+   es el contenido (mini saldos, botones rápidos, lista de movimientos con
+   concepto nowrap) ensanchaban la página más allá del teléfono; el
+   navegador alejaba la vista y todo se veía angosto con margen a la derecha.
+   Regla: toda columna es minmax(0,1fr), todo hijo puede encoger
+   (min-width:0) y ningún texto empuja el ancho. Diseño/iconos/fuente
+   intactos; solo cambia cómo se adapta el ancho.
+   ========================================================================== */
+html,body{width:100%;max-width:100%;overflow-x:clip}
+#app{width:100%;max-width:100%}
+main{width:100%;max-width:48rem;margin-inline:auto;
+  padding:1rem max(1rem,env(safe-area-inset-right)) calc(7rem + env(safe-area-inset-bottom)) max(1rem,env(safe-area-inset-left))}
+main section,main article,main div,main p,main h2,main h3,main button,main label{min-width:0}
+main img,main svg{max-width:100%}
+main p,main h2,main h3,main span,main button{overflow-wrap:break-word}
+.hero .left{font-size:clamp(2.25rem,11vw,3rem);line-height:1.1}
+.big-amt{overflow-wrap:anywhere}
+.flow .amt{font-size:clamp(1.15rem,5.5vw,1.5rem);line-height:1.3;overflow-wrap:anywhere}
+.flow-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.mini-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+.mini{padding:.75rem .375rem}
+.mini .v{white-space:normal;overflow-wrap:anywhere}
+.quick-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+.quick-grid .btn-soft{padding-inline:.375rem;white-space:normal;text-align:center}
+.cards{grid-template-columns:minmax(0,1fr)}
+.card{width:100%;max-width:100%}
+.grid-gap{grid-template-columns:minmax(0,1fr)}
+.grid-gap>*{min-width:0;max-width:100%}
+.mov-list{width:100%;max-width:100%}
+.mov{max-width:100%}
+.mov .main{flex:1 1 auto;min-width:0}
+.mov .concept{max-width:100%}
+.mov .meta{overflow-wrap:anywhere}
+.mov .amt{flex:none;text-align:right}
+.up-item{max-width:100%}
+.up-item>span:first-child{flex:1 1 auto;min-width:0}
+.up-item .name{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere}
+.up-item .meta{overflow-wrap:anywhere}
+.up-item>span:last-child{flex:none;text-align:right;white-space:nowrap}
+.up-head{gap:.5rem}
+.up-head span:last-child{flex:none;white-space:nowrap}
+.cat{width:100%;max-width:100%}
+.cat-head>*{min-width:0}
+.cat-name .txt{white-space:normal;overflow-wrap:anywhere}
+.filters{grid-template-columns:repeat(2,minmax(0,1fr))}
+.field{min-width:0}
+.input{max-width:100%;min-width:0}
+.form{grid-template-columns:minmax(0,1fr)}
+.form .cols2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.auth-actions,.backup-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem}
+.auth-actions button,.backup-actions button{white-space:normal}
+.banner{max-width:100%}
+.banner>span:first-child{min-width:0;overflow-wrap:anywhere}
+.row-between>*{min-width:0}
+.section-head>*{min-width:0}
+nav.tabs{width:100%;max-width:100vw}
+nav.tabs .inner{width:100%;max-width:48rem;grid-template-columns:repeat(5,minmax(0,1fr))}
+nav.tabs button{min-width:0;padding-inline:.125rem}
+.sheet-back{padding-inline:0}
+.sheet{width:min(100%,32rem);max-width:100%;overflow-x:clip}
+.import-rows{grid-template-columns:minmax(0,1fr)}
+.import-row{max-width:100%}
+.import-row .top{flex-wrap:wrap}
+.import-row .amount{width:min(7rem,100%)}
+.import-row .grid2{grid-template-columns:repeat(2,minmax(0,1fr))}
+table{display:block;max-width:100%;overflow-x:auto}
+.welcome{width:100%;max-width:100%}
+/* Teléfono estrecho: que nada se aplaste ni se parta feo */
+@media(max-width:380px){
+  main{padding-inline:.75rem}
+  .hero{padding:1.25rem 1rem}
+  .card{padding:1rem}
+  .flow{padding:.875rem .75rem}
+  .mov{padding:.75rem}
+  .form .cols2{grid-template-columns:minmax(0,1fr)}
+  .import-row .grid2{grid-template-columns:minmax(0,1fr)}
+  .auth-actions,.backup-actions{grid-template-columns:minmax(0,1fr)}
+  .filters{grid-template-columns:minmax(0,1fr)}
+}
+/* Tablet: dos columnas donde ayuda, centrado */
+@media(min-width:640px){
+  .cards{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .filters{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .sheet-back{padding-inline:1rem}
+}
+/* PC: contenedor más ancho, tres columnas de tarjetas, nav centrada igual */
+@media(min-width:1024px){
+  main{max-width:64rem}
+  nav.tabs .inner{max-width:64rem}
+  .cards{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .span2{grid-column:span 2}
+}
+.mini .v{font-size:clamp(11px,3.4vw,12.5px);letter-spacing:-.04em}
+.banner{flex-wrap:wrap}
+.banner>span:first-child{flex:1 1 12rem}
+@media(max-width:380px){.mini{padding:.625rem .25rem}.mini .lbl{font-size:12px}}

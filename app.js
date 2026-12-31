@@ -979,10 +979,38 @@ async function refreshAfi() {
    con serverTimestamp (_serverAt) y la bajada es por cursor, no completa. */
 const FB = {
   configured: false, user: null, auth: null, db: null, mods: null,
-  syncing: false, lastSync: "", error: "", adapter: null, metaKnown: false,
+  syncing: false, lastSync: "", error: "", adapter: null, metaKnown: false, pendingMergeUid: "",
 };
 const SYNC_CURSOR_KEY = "pocima-sync-cursor-v1";
-let syncCursorMs = Number(localStorage.getItem(SYNC_CURSOR_KEY) || 0) || 0;
+const MERGED_UIDS_KEY = "pocima-merged-uids-v1";
+let syncCursorMs = 0;
+let syncCursorUid = "";
+function loadSyncCursor(uid) {
+  syncCursorUid = uid || "";
+  syncCursorMs = uid ? (Number(localStorage.getItem(`${SYNC_CURSOR_KEY}:${uid}`) || 0) || 0) : 0;
+}
+function saveSyncCursor() {
+  if (!syncCursorUid) return;
+  try { localStorage.setItem(`${SYNC_CURSOR_KEY}:${syncCursorUid}`, String(syncCursorMs)); } catch { /* idem */ }
+}
+function mergedUids() {
+  try { const v = JSON.parse(localStorage.getItem(MERGED_UIDS_KEY) || "[]"); return Array.isArray(v) ? v : []; }
+  catch { return []; }
+}
+/* Importar primero y crear la cuenta después: al entrar, TODO lo local
+   (importado o no) se encola una vez por cuenta y se mezcla por registro
+   contra Firestore. Mismo id + mismo contenido = 0 escrituras; si el
+   servidor tiene algo más nuevo, gana ese y no se borra nada local.
+   Idempotente: repetir login/sync no duplica. */
+function prepareMergeForUser(user) {
+  if (!user?.uid) return;
+  loadSyncCursor(user.uid);
+  FB.pendingMergeUid = mergedUids().includes(user.uid) ? "" : user.uid;
+  if (!FB.pendingMergeUid) return;
+  syncCursorMs = 0; // primera mezcla: bajar todo lo de esta cuenta
+  for (const name of TABLES) for (const row of tables[name]) enqueue(name, row.id);
+  saveLocal();
+}
 function firebaseConfigured() {
   const c = window.POCIMA_FIREBASE_CONFIG || {};
   return Boolean(c.apiKey && c.projectId && !String(c.apiKey).startsWith("PEGAR") && !String(c.projectId).startsWith("PEGAR"));
@@ -1053,6 +1081,7 @@ async function initFirebase() {
       FB.error = "";
       FB.adapter = user ? firestoreAdapter(user.uid, mods) : null;
       FB.metaKnown = false;
+      if (user) prepareMergeForUser(user); else { FB.pendingMergeUid = ""; loadSyncCursor(""); }
       render();
       if (user) await syncNow();
     });
@@ -1120,7 +1149,7 @@ async function syncNow() {
       // Guardar primero los datos fusionados; solo después avanzar el cursor.
       saveLocal();
       syncCursorMs = maxServerMs;
-      try { localStorage.setItem(SYNC_CURSOR_KEY, String(syncCursorMs)); } catch { /* idem */ }
+      saveSyncCursor();
     }
     // Meta una sola vez por sesión si no existe (no en cada sincronización).
     // Si la cola ya trae meta (importación), esa escritura es la de meta.
@@ -1165,6 +1194,15 @@ async function syncNow() {
     }
     FB.lastSync = new Date().toLocaleTimeString("es-DO", { hour: "numeric", minute: "2-digit" });
     FB.error = "";
+    if (FB.pendingMergeUid) {
+      const uids = mergedUids();
+      if (!uids.includes(FB.pendingMergeUid)) {
+        uids.push(FB.pendingMergeUid);
+        try { localStorage.setItem(MERGED_UIDS_KEY, JSON.stringify(uids)); } catch { /* idem */ }
+      }
+      FB.pendingMergeUid = "";
+      saveSyncCursor();
+    }
     saveLocal();
     if (changedLocal) render();
     else renderSyncStatus();
@@ -1181,7 +1219,7 @@ async function syncNow() {
 }
 function syncStateLabel() {
   if (!FB.configured && !FB.adapter) return "Falta conectar Firebase · modo local sin internet.";
-  if (!FB.user && !FB.adapter) return "Inicia sesión para sincronizar tus datos.";
+  if (!FB.user && !FB.adapter) return "Datos en este teléfono · crea tu cuenta para sincronizar";
   if (FB.error) return "Error de sincronización";
   if (queue.length) return "Pendiente";
   return "Sincronizado";
@@ -1194,12 +1232,13 @@ function renderSyncStatus() {
 }
 function syncStatusHtml() {
   const label = syncStateLabel();
-  if (label.startsWith("Falta") || label.startsWith("Inicia")) return label;
+  if (label.startsWith("Falta") || label.startsWith("Datos en este")) return label;
+  const email = esc(FB.user?.email || "");
   const detail = label === "Error de sincronización"
-    ? "Tus cambios están guardados en el teléfono."
+    ? `${email ? `${email} · ` : ""}tus cambios están guardados en el teléfono.`
     : label === "Pendiente"
-      ? `${queue.length} cambio${queue.length === 1 ? "" : "s"} por subir${navigator.onLine ? "" : " · sin conexión"}.`
-      : `${FB.lastSync ? `${FB.lastSync} · ` : ""}${esc(FB.user?.email || "")}`;
+      ? `${email ? `${email} · ` : ""}${queue.length} cambio${queue.length === 1 ? "" : "s"} por subir${navigator.onLine ? "" : " · sin conexión"}.`
+      : `${FB.lastSync ? `${FB.lastSync} · ` : ""}${email}`;
   const retry = label !== "Sincronizado"
     ? ` <button type="button" class="btn-soft" style="padding:.3rem .8rem;min-height:2.25rem" data-action="sync-now">Reintentar</button>`
     : "";
@@ -1224,6 +1263,7 @@ window.PocimaSync = {
     FB.configured = true;
     FB.user = user || { email: "prueba@pocima.test", uid: "test-uid" };
     FB.metaKnown = false;
+    prepareMergeForUser(FB.user);
     FB.error = "";
     render();
   },
@@ -1232,7 +1272,7 @@ window.PocimaSync = {
   cursor: () => syncCursorMs,
   resetCursor() {
     syncCursorMs = 0;
-    try { localStorage.removeItem(SYNC_CURSOR_KEY); } catch { /* idem */ }
+    try { localStorage.removeItem(SYNC_CURSOR_KEY); if (syncCursorUid) localStorage.removeItem(`${SYNC_CURSOR_KEY}:${syncCursorUid}`); } catch { /* idem */ }
   },
 };
 
@@ -1883,7 +1923,7 @@ function calderoHtml(data) {
 }
 
 function syncBoxHtml() {
-  return `<section aria-label="Cuenta y sincronización" class="card" style="margin-top:1rem">
+  return `<section aria-label="Cuenta y sincronización" class="card">
     <h3>${icon("shield", 22)} Cuenta y sincronización</h3>
     <p id="sync-status" class="small" style="margin-top:.5rem">${syncStatusHtml()}</p>
     ${FB.user ? `<button type="button" class="btn-soft" style="margin-top:.75rem" data-action="logout">Cerrar sesión</button>
@@ -1891,7 +1931,7 @@ function syncBoxHtml() {
     : `<form id="login-form" class="form" style="margin-top:.75rem">
         <label class="field"><span>Correo</span><input class="input" type="email" name="email" autocomplete="email" required aria-label="Correo"></label>
         <label class="field"><span>Contraseña</span><input class="input" type="password" name="password" autocomplete="current-password" required minlength="6" aria-label="Contraseña"></label>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:.5rem">
+        <div class="auth-actions">
           <button type="submit" class="btn-gold" data-mode="login">Entrar</button>
           <button type="submit" class="btn-soft" data-mode="create">Crear cuenta</button>
         </div>
@@ -1902,7 +1942,7 @@ function syncBoxHtml() {
 function backupBoxHtml() {
   return `<section aria-label="Respaldo" class="card" style="margin-top:1rem">
     <h3>${icon("shield", 22)} Respaldo</h3>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:.5rem;margin-top:.75rem">
+    <div class="backup-actions" style="margin-top:.75rem">
       <button type="button" class="btn-soft" data-action="export-backup">${icon("download", 20)} Exportar</button>
       <button type="button" class="btn-soft" data-action="import-backup-ask">${icon("upload", 20)} Importar</button>
     </div>
@@ -1914,7 +1954,8 @@ function cofresHtml(data) {
   return `<section>
     <div class="row-between"><h2>${icon("chest", 26)} Cofres</h2>
       <button type="button" class="btn-gold" data-action="new-account">${icon("plus", 18)} Cuenta</button></div>
-    <div class="cards" style="margin-top:0">
+    ${syncBoxHtml()}
+    <div class="cards">
       ${data.accounts.map((a) => `<article class="card" style="background:${esc(a.color || "#f6c6d8")}">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:.5rem">
           <div style="display:flex;gap:.6rem;align-items:flex-start">
@@ -1937,7 +1978,6 @@ function cofresHtml(data) {
         <button type="button" class="chip" style="margin-top:.75rem" data-action="movement-for-account" data-id="${a.id}">${icon("plus", 16)} Movimiento</button>
       </article>`).join("")}
     </div>
-    ${syncBoxHtml()}
     ${backupBoxHtml()}
   </section>`;
 }
