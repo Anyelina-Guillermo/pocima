@@ -1,0 +1,43 @@
+rules_version = '2';
+
+// Pócima: cada persona solo puede leer y escribir SUS datos.
+// Modelo por registro (sincronización incremental, solo el cambio):
+//   users/{uid}/accounts/{id}    users/{uid}/movements/{id}
+//   users/{uid}/categories/{id}  users/{uid}/recurrents/{id}
+//   users/{uid}/goals/{id}       users/{uid}/debts/{id}
+//   users/{uid}/meta/settings
+// Sin iniciar sesión no se accede a nada.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+
+      match /accounts/{id} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+      match /movements/{id} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+      match /categories/{id} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+      match /recurrents/{id} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+      match /goals/{id} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+      match /debts/{id} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+      match /meta/{id} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+    }
+
+    // Cualquier otra ruta: denegada.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

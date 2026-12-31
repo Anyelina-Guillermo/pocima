@@ -1,0 +1,63 @@
+{
+    "background_color": "#eaf7ef",
+    "categories": [
+        "finance",
+        "productivity"
+    ],
+    "description": "Cuentas, movimientos, presupuestos, deudas y metas. Tu dinero, sin hechizos raros.",
+    "display": "standalone",
+    "icons": [
+        {
+            "purpose": "any",
+            "sizes": "192x192",
+            "src": "icon-192.png",
+            "type": "image/png"
+        },
+        {
+            "purpose": "any",
+            "sizes": "512x512",
+            "src": "icon-512.png",
+            "type": "image/png"
+        },
+        {
+            "purpose": "maskable",
+            "sizes": "512x512",
+            "src": "icon-maskable-512.png",
+            "type": "image/png"
+        }
+    ],
+    "id": "./",
+    "lang": "es-DO",
+    "name": "P\u00f3cima",
+    "orientation": "portrait",
+    "scope": "./",
+    "short_name": "P\u00f3cima",
+    "shortcuts": [
+        {
+            "icons": [
+                {
+                    "sizes": "192x192",
+                    "src": "icon-192.png",
+                    "type": "image/png"
+                }
+            ],
+            "name": "Gasto",
+            "short_name": "Gasto",
+            "url": "./?accion=gasto"
+        },
+        {
+            "icons": [
+                {
+                    "sizes": "192x192",
+                    "src": "icon-192.png",
+                    "type": "image/png"
+                }
+            ],
+            "name": "Ingreso",
+            "short_name": "Ingreso",
+            "url": "./?accion=ingreso"
+        }
+    ],
+    "start_url": ".",
+    "theme_color": "#eaf7ef"
+}
