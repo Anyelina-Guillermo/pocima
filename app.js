@@ -420,7 +420,7 @@ function deriveState(monthStr) {
         if (historical) historicalPaymentsCents += m.amountCents;
       }
     }
-    const settled = d.status === "settled";
+    const settled = d.status === "settled" || (d.balanceCents||0) <= 0;
     return { ...d, status: settled ? "settled" : "active", historicalPaymentsCents,
       balanceCents: settled ? 0 : Math.max(0, bal) };
   });
@@ -2199,17 +2199,12 @@ function tesoroHtml(data) {
     ${data.debts.length === 0 ? `<p class="empty">Sin préstamos.</p>` : ""}
     <div class="grid-gap">
       ${[...data.debts].sort((a,b)=>(a.status==="settled")-(b.status==="settled")).map((d) => {
-        const settled = d.status === "settled";
-        const diff = (d.historicalPaidCents||0) - (d.originalCents||0);
-        const abonos = data.movements.filter((m)=>m.debtId===d.id && m.type==="loan_payment" && !m.affectsBalance);
+        const settled = d.status === "settled" || (d.balanceCents||0) <= 0;
         return `<div class="cat">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:.5rem">
           <div style="min-width:0"><p class="bold">${icon("loan", 20)} ${esc(d.name)}${d.creditor ? ` · ${esc(d.creditor)}` : ""}</p>
-          <p style="font-size:1.5rem;font-weight:800" class="${settled ? "green" : "red"}">${settled ? "Saldado" : fmt(d.balanceCents, d.currency)}</p>
-          ${settled ? `<p class="small">Original ${fmt(d.originalCents||0, d.currency)} · pagado/reconocido ${fmt(d.historicalPaidCents||0, d.currency)}${diff ? ` · diferencia ${diff>0?"+":"−"}${fmt(Math.abs(diff), d.currency)}` : ""}</p>
-          <p class="small dim">${d.closedDate ? `Cierre ${esc(d.closedDate)} · ` : ""}${esc(d.historicalMethod || "Histórico")}</p>` : ""}
-          ${d.note ? `<p class="small dim">${esc(d.note)}</p>` : ""}
-          ${abonos.length ? `<p class="small dim">Abonos históricos: ${abonos.map((m)=>`${esc(m.date)} ${fmt(m.amountCents, m.currency)}`).join(" · ")}</p>` : ""}
+          <p style="font-size:1.5rem;font-weight:800" class="${settled ? "green" : "red"}">${settled ? "✓ Saldado" : fmt(d.balanceCents, d.currency)}</p>
+          ${d.note ? `<p class="small dim">${esc(d.note)}</p>` : (settled && d.closedDate ? `<p class="small dim">${esc(dateLabel(d.closedDate) + " " + d.closedDate.slice(0,4))}</p>` : "")}
           </div>
           <div style="display:flex;gap:.25rem">
             <button type="button" class="icon-btn soft" aria-label="Editar ${esc(d.name)}" data-action="edit-debt" data-id="${d.id}">${icon("pencil", 14)}</button>
@@ -2217,7 +2212,7 @@ function tesoroHtml(data) {
           </div>
         </div>
         ${settled ? "" : `<button type="button" class="btn-gold btn-block" style="margin-top:.5rem" data-action="pay-debt" data-id="${d.id}">Registrar pago</button>`}
-        <button type="button" class="btn-soft btn-block" style="margin-top:.5rem" data-action="pay-debt-historical" data-id="${d.id}">Abono histórico ya pagado</button>
+        ${settled ? "" : `<button type="button" class="btn-soft btn-block" style="margin-top:.5rem" data-action="pay-debt-historical" data-id="${d.id}">Abono histórico ya pagado</button>`}
       </div>`;}).join("")}
     </div>
   </section>`;
