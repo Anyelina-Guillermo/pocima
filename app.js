@@ -475,13 +475,16 @@ function suggestedCommission(type, amountCents, src, dst) {
   if (!src || src.kind === "cash" || amountCents <= 0) return 0;
   if (type === "card_payment") return Math.round(amountCents * 0.002);
   if (type !== "transfer" && type !== "loan_payment") return 0;
-  if (dst && norm(src.bank) === "banfondesa" && norm(dst.bank) === "bdi") return 7000;
-  if (!dst) return type === "loan_payment" ? Math.round(amountCents * 0.002) : 0;
+  const srcBank = detectBankName(`${src.bank} ${src.name}`) || norm(src.bank);
+  const dstBank = dst ? (detectBankName(`${dst.bank} ${dst.name}`) || norm(dst.bank)) : "";
+  if (dst && srcBank === "Banfondesa" && dstBank === "BDI") return 7000;
+  if (!dst) return Math.round(amountCents * 0.002);
   if (dst.kind === "cash") return 0;
-  return src.bank !== "" && norm(src.bank) === norm(dst.bank) ? 0 : Math.round(amountCents * 0.002);
+  return srcBank !== "" && srcBank === dstBank ? 0 : Math.round(amountCents * 0.002);
 }
 const isFundAccount = (a) => a && (a.unitsMicro > 0 || /afi/i.test(`${a.name} ${a.bank}`));
-function adjustFundUnits(accId, effectCents) {
+function adjustFundUnits(accId, effectCents, movementType) {
+  if (movementType && movementType !== "transfer") return;
   const acc = tables.accounts.find((a) => a.id === accId && !a._del);
   if (!acc || !isFundAccount(acc) || acc.quotaValueMicro <= 0 || effectCents === 0) return;
   const delta = Math.round((effectCents / 100) / (acc.quotaValueMicro / 1e6) * 1e6);
@@ -587,9 +590,9 @@ function saveMovement(args) {
       .map((acc) => [acc.id, -movementEffect(acc, existing)]);
     Object.assign(existing, rest, { affectsBalance: affects });
     markChanged("movements", existing);
-    for (const [accId, eff] of oldEffects) adjustFundUnits(accId, eff);
+    for (const [accId, eff] of oldEffects) adjustFundUnits(accId, eff, existing.type);
     for (const acc of [srcAcc, dstAcc].filter(Boolean)) {
-      adjustFundUnits(acc.id, movementEffect(acc, existing));
+      adjustFundUnits(acc.id, movementEffect(acc, existing), existing.type);
     }
     syncCashbackPending({ id: existing.id, ...existing });
     return existing.id;
@@ -603,7 +606,7 @@ function saveMovement(args) {
   tables.movements.push(row);
   markChanged("movements", row);
   for (const acc of [srcAcc, dstAcc].filter(Boolean)) {
-    adjustFundUnits(acc.id, movementEffect(acc, row));
+    adjustFundUnits(acc.id, movementEffect(acc, row), row.type);
   }
   syncCashbackPending({ id: row.id, ...row });
   return row.id;
@@ -621,7 +624,7 @@ function deleteRow(table, id) {
     row.deletedAt = new Date().toISOString();
     markChanged("movements", row);
     for (const acc of accRows.filter((a) => a.id === row.accountId || a.id === row.toAccountId)) {
-      adjustFundUnits(acc.id, -movementEffect(acc, row));
+      adjustFundUnits(acc.id, -movementEffect(acc, row), row.type);
     }
   } else {
     // Desenlazar lo que apuntaba a esta fila, sin borrar movimientos.
@@ -806,7 +809,7 @@ function registerRecurrent(id, date = todayDO()) {
   };
   tables.movements.push(row);
   markChanged("movements", row);
-  for (const acc of [srcAcc, dstAcc].filter(Boolean)) adjustFundUnits(acc.id, movementEffect(acc, row));
+  for (const acc of [srcAcc, dstAcc].filter(Boolean)) adjustFundUnits(acc.id, movementEffect(acc, row), row.type);
   r.nextDate = next;
   r.amountCents = r.amountCents + r.stepCents;
   markChanged("recurrents", r);
@@ -1305,20 +1308,100 @@ window.PocimaSync = {
    necesita red la primera vez (librerías CDN), luego quedan en caché. */
 function classifyRow(concept, direction, statementKind, modelType) {
   const c = norm(concept);
+  if (/(comision|cargo por|mantenimiento|anualidad|impuesto|itbis|dgii|interes.*financiamiento|mora)/.test(c) && direction === "debit") return "fee";
   if (statementKind === "credit_card") {
-    if (direction === "credit" && /(cashback|cash back|recompensa|devolucion|puntos)/.test(c)) return "cashback";
+    if (direction === "credit" && /(cashback|cash back|recompensa)/.test(c)) return "cashback";
+    if (direction === "credit" && /(devolucion|reverso|ajuste a favor)/.test(c)) return "income";
     if (direction === "credit") return "card_payment";
-    if (/(interes|comision|cargo|mora|financiamiento|anualidad|seguro)/.test(c)) return "fee";
     return "expense";
   }
   if (direction === "credit" && /(cashback|cash back|recompensa)/.test(c)) return "cashback";
   if (direction === "credit" && /(ganancia|rendimiento)/.test(c)) return "interest";
-  if (direction === "credit" && /(aporte|incremento de aportes)/.test(c)) return "transfer";
-  if (/(comision|cargo por|mantenimiento|anualidad|impuesto|itbis|dgii)/.test(c) && direction === "debit") return "fee";
+  if (direction === "debit" && /(pago.*tarjeta|pago tc\b)/.test(c)) return "card_payment";
+  if (direction === "debit" && /(pago.*prestamo|abono.*prestamo|cuota.*prestamo)/.test(c)) return "loan_payment";
+  if (direction === "credit" && /(prestamo recibido|desembolso.*prestamo)/.test(c)) return "loan_received";
+  if (/(transferencia|pago al instante|lbtr|ach|aporte afi|aporte bdi|aporte|inversion)/.test(c)) return "transfer";
   if (/interes/.test(c) && direction === "credit") return "interest";
   if (direction === "credit" && modelType === "expense") return "income";
   if (direction === "debit" && modelType === "income") return "expense";
   return modelType;
+}
+function suggestCategoryName(concept, type, direction) {
+  const c = norm(concept);
+  if (type === "fee") return "Comisiones";
+  if (type === "interest") return "Intereses";
+  if (type === "cashback" || type === "cashback_pending") return "Cashback/recompensas";
+  if (["transfer", "card_payment", "loan_received", "loan_payment"].includes(type)) return "";
+  const rules = [
+    ["Salario", /(salario|sueldo|nomina|pago de nomina|empleador)/],
+    ["Regalos", /(regalo|gift|bono|bonificacion)/],
+    ["Internet y cel", /(claro|altice|internet|telefono|celular|recarga|viva|wind|telecable|fibra)/],
+    ["Salud", /(farmacia|medico|clinica|hospital|laboratorio|salud|dental|odontolog|optica|seguro medico)/],
+    ["Colegio", /\b(colegio|escuela|matricula|uniforme|libro escolar|utiles)\b/],
+    ["Comida", /\b(supermercado|colmado|mercado|comida|restaurante|pizzeria|burger|pollo|carne|panaderia|cafeteria|delivery|pedidosya|uber eats|bravo|jumbo|sirena|ole|plaza lama|pricesmart)\b/],
+    ["Chucherías", /(chucheria|dulce|helado|snack|galleta|chocolate|refresco)/],
+    ["Temu/compras personales", /(temu|shein|amazon|ebay|aliexpress|compra personal|tienda|mall|ropa|zapato|bolso)/],
+    ["Ocio/viajes", /(roblox|paypal|netflix|spotify|youtube|disney|hbo|cine|juego|viaje|hotel|vuelo|airbnb|ocio)/],
+    ["Transporte", /(uber|didi|taxi|gasolina|combustible|peaje|transporte|bus|metro|parqueo)/],
+    ["Familia", /(familia|mama|papa|abuela|tio|tia|hermano|hermana)/],
+    ["Cargos extras", /(cargo extra|mora|penalidad|multa|recargo)/],
+  ];
+  for (const [name, re] of rules) if (re.test(c)) return name;
+  return "";
+}
+function detectBankName(text) {
+  const f = norm(text);
+  const aliases = [
+    ["AFI Universal", /(afi universal|universal liquidez)/],
+    ["Banfondesa", /banfondesa/],
+    ["Banreservas", /(banreservas|banco de reservas)/],
+    ["Popular", /(banco popular|popular)/],
+    ["Qik", /\bqik\b/],
+    ["BDI", /(banco bdi|\bbdi\b)/],
+  ];
+  let best = "", bestAt = Infinity;
+  for (const [name, re] of aliases) {
+    const m = f.match(re);
+    if (m && m.index < bestAt) { best = name; bestAt = m.index; }
+  }
+  return best;
+}
+function labeledMoney(raw, labels) {
+  for (const label of labels) {
+    const m = raw.match(new RegExp(`${label}[^\\d-]{0,35}(-?[\\d]{1,3}(?:[.,]\\d{3})*[.,]\\d{2}|-?\\d+[.,]\\d{2})`, "i"));
+    if (m) return parseAmountToken(m[1]);
+  }
+  return null;
+}
+function labeledText(raw, labels) {
+  for (const label of labels) {
+    const m = raw.match(new RegExp(`${label}\\s*:?\\s*([^\\n]{2,90})`, "i"));
+    if (m) return m[1].replace(/\s+/g, " ").trim().slice(0, 120);
+  }
+  return "";
+}
+function extractReference(raw) {
+  const m = raw.match(/(?:referencia|ref\.?|no\.?\s*(?:de\s*)?(?:transaccion|operacion|confirmacion)|confirmacion|autorizacion)\s*:?\s*#?\s*([A-Za-z0-9-]{4,40})/i);
+  return m ? m[1] : "";
+}
+function extractDocumentDate(raw, yearGuess) {
+  const labeled = raw.match(/(?:fecha(?:\s+de\s+(?:transaccion|pago|operacion))?|dia)\s*:?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[\/.\-]\d{1,2}(?:[\/.\-]\d{2,4})?|\d{1,2}\s+(?:ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*(?:\s+(?:de\s+)?\d{4})?)/i);
+  const tok = labeled?.[1] || "";
+  let m = tok.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) return isValidDate(tok) ? tok : "";
+  m = tok.match(/^(\d{1,2})[\/.\-](\d{1,2})(?:[\/.\-](\d{2,4}))?$/);
+  if (m) {
+    const yy = m[3] ? (m[3].length === 2 ? `20${m[3]}` : m[3]) : String(yearGuess);
+    const d = `${yy}-${String(m[2]).padStart(2, "0")}-${String(m[1]).padStart(2, "0")}`;
+    return isValidDate(d) ? d : "";
+  }
+  m = tok.match(/^(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)/i);
+  if (m) {
+    const yy = (tok.match(/\b(20\d{2})\b/) || [])[1] || yearGuess;
+    const d = `${yy}-${String(MONTHS_ES[m[2].toLowerCase()]).padStart(2, "0")}-${String(m[1]).padStart(2, "0")}`;
+    return isValidDate(d) ? d : "";
+  }
+  return "";
 }
 function loadScript(src) {
   return new Promise((resolve, reject) => {
@@ -1381,8 +1464,15 @@ async function preprocessImageForOcr(file) {
     bitmap.close?.();
     const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const d = img.data;
+    let lumSum = 0, lumCount = 0;
+    for (let i = 0; i < d.length; i += 64) {
+      lumSum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      lumCount++;
+    }
+    const invert = lumCount > 0 && lumSum / lumCount < 110; // captura en modo oscuro
     for (let i = 0; i < d.length; i += 4) {
-      const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      let gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      if (invert) gray = 255 - gray;
       const v = Math.max(0, Math.min(255, (gray - 128) * 1.35 + 128));
       d[i] = d[i + 1] = d[i + 2] = v;
     }
@@ -1408,18 +1498,49 @@ async function extractImageText(file, onProgress) {
   }
   const prepared = await preprocessImageForOcr(file);
   let text = await ocrOnce(prepared, onProgress, "Leyendo tu imagen…");
-  const afi = parseAfiStatement(text);
-  if (afi?.complete) return text;
-  // Segunda pasada con la imagen original: a veces la tabla se lee mejor
-  // sin contraste. Se conserva la lectura con más datos AFI útiles.
+  const scoreText = (t) => {
+    const afi = parseAfiStatement(t);
+    if (afi?.complete) return 100 + afi.score;
+    const f = norm(t);
+    return (t.match(/\d{1,2}[\/.\-]\d{1,2}/g) || []).length * 3 +
+      (t.match(/[\d]{1,3}(?:[.,]\d{3})*[.,]\d{2}/g) || []).length * 2 +
+      (detectBankName(t) ? 5 : 0) +
+      (/(total|monto|comision|referencia|balance|saldo|transferencia|pago)/.test(f) ? 5 : 0) +
+      Math.min(10, t.replace(/\s+/g, "").length / 200);
+  };
+  if (parseAfiStatement(text)?.complete) return text;
   try {
-    const second = await ocrOnce(file, onProgress, "Releyendo la tabla…");
-    const afi2 = parseAfiStatement(second);
-    if ((afi2?.score || 0) > (afi?.score || 0) || second.length > text.length * 1.4) text = second;
+    const second = await ocrOnce(file, onProgress, "Releyendo…");
+    if (scoreText(second) > scoreText(text)) text = second;
   } catch { /* queda la primera lectura */ }
   return text;
 }
 
+async function ocrScannedPdf(file, password, onProgress) {
+  if (!window.pdfjsLib) await extractPdfText(file, password).catch(() => "");
+  if (!window.Tesseract) {
+    await loadScript("https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js");
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const pdf = await window.pdfjsLib.getDocument({ data: bytes, ...(password ? { password } : {}) }).promise;
+  const out = [];
+  const total = Math.min(pdf.numPages, 20);
+  for (let p = 1; p <= total; p++) {
+    const page = await pdf.getPage(p);
+    const viewport = page.getViewport({ scale: 2 });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(viewport.width);
+    canvas.height = Math.round(viewport.height);
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (blob) out.push(await ocrOnce(blob, onProgress, `Leyendo página ${p}…`));
+    page.cleanup();
+  }
+  try { await pdf.destroy(); } catch { /* cerrado */ }
+  return out.join("\n");
+}
 const MONTHS_ES = { ene: 1, feb: 2, mar: 3, abr: 4, may: 5, jun: 6, jul: 7, ago: 8, sep: 9, set: 9, oct: 10, nov: 11, dic: 12 };
 function parseAmountToken(tok) {
   const clean = String(tok).replace(/[^0-9.,-]/g, "");
@@ -1547,15 +1668,14 @@ function coherentRow(row) {
   if (row.direction === "debit" && row.type === "income") row.type = "expense";
   if (row.type === "income") row.direction = "credit";
   if (row.type === "expense" || row.type === "fee") row.direction = "debit";
-  if (!["transfer", "card_payment"].includes(row.type)) row.commissionCents = 0;
+  if (!["transfer", "card_payment", "loan_payment"].includes(row.type)) row.commissionCents = 0;
   return row;
 }
 
 function parseStatementText(text, sourceKind) {
   const raw = String(text || "");
   const flat = norm(raw);
-  const banks = ["AFI Universal", "Banfondesa", "Banreservas", "Popular", "Qik", "BDI"];
-  const bank = banks.find((b) => flat.includes(norm(b))) || "";
+  const bank = detectBankName(raw);
   const last4Match = raw.match(/(?:\*{2,}|x{2,}|···|\.\.\.)\s*(\d{4})\b/) || raw.match(/(?:cuenta|tarjeta)[^\d]{0,20}(\d{4})\b/i);
   const accountLast4 = last4Match ? last4Match[1] : "";
   const isCard = /(tarjeta de credito|credito disponible|limite de credito|pago minimo|fecha de corte)/.test(flat);
@@ -1624,29 +1744,86 @@ function parseStatementText(text, sourceKind) {
     const tail = rest.slice(conceptEnd);
     const cNorm = norm(concept);
     let direction = "debit";
-    if (/\bCR\b/i.test(tail) || /(pago|abono|cashback|recompensa|deposito|credito|interes|ganancia|rendimiento|aporte|transferencia recibida|recibido)/.test(cNorm)) {
+    if (/\bDR\b/i.test(tail)) direction = "debit";
+    else if (/\bCR\b/i.test(tail) || /(cashback|recompensa|transferencia recibida|deposito recibido|abono recibido|credito a favor|interes acreditado|ganancia|rendimiento|salario|sueldo|nomina|devolucion|reverso)/.test(cNorm)) {
       direction = "credit";
     }
-    if (/-/.test(amounts[amounts.length - (amounts.length >= 2 ? 2 : 1)][1])) direction = "credit";
+    // En tarjeta, pago/abono baja deuda; en cuenta, pago de servicio/tarjeta/préstamo sale.
+    if (statementKind === "credit_card" && /(pago|abono)/.test(cNorm)) direction = "credit";
     const modelType = direction === "credit" ? "income" : "expense";
     const type = classifyRow(concept, direction, statementKind, modelType);
     rows.push({
-      date, concept, amountCents, commissionCents: 0, direction, type,
+      date, concept, amountCents, commissionCents: 0, commissionSource: "", direction, type,
       currency: /US\$/i.test(line) ? "USD" : currency,
-      categoryId: null, categoryName: "", balanceAfterCents,
-      reference: "", suggestedToAccountId: null, matchMovementId: null, matchLabel: "",
+      categoryId: null, categoryName: suggestCategoryName(concept, type, direction), balanceAfterCents,
+      reference: extractReference(line), suggestedToAccountId: null, matchMovementId: null, matchLabel: "",
+      destinationName: "", destinationBank: "", destinationLast4: "",
       isAccumulatedGain: false,
     });
   }
-  // Recibo/comprobante sin fecha en línea: un total suelto.
-  if (!rows.length && sourceKind === "image") {
-    const total = findMoney(/(?:total|monto|importe)[^\d-]{0,25}(-?[\d.,]+)/i);
-    if (total) {
+  // Comprobante/recibo: formulario según tipo, no fila genérica.
+  const docDate = extractDocumentDate(raw, yearGuess) || todayDO();
+  const docReference = extractReference(raw);
+  const realCommission = labeledMoney(raw, ["comisi[oó]n(?:\\s+bancaria)?", "cargo por (?:transferencia|pago)"]);
+  const labeledAmount = labeledMoney(raw, ["monto(?:\\s+a\\s+(?:transferir|pagar))?", "importe", "valor"]);
+  const labeledTotal = labeledMoney(raw, ["total(?:\\s+a\\s+pagar)?", "total debitado", "monto total"]);
+  const originName = labeledText(raw, ["cuenta origen", "origen", "desde"]);
+  const destinationName = labeledText(raw, ["cuenta destino", "beneficiario", "destino", "para", "a favor de"]);
+  const destinationBank = detectBankName(destinationName) ||
+    (/(destino|beneficiario)/.test(flat) ? detectBankName(raw.slice(Math.max(0, flat.indexOf("destino")))) : "");
+  const destLast4 = (destinationName.match(/(\d{4})\b/) || [])[1] || "";
+  const isTransferDoc = /(comprobante de transferencia|transferencia (?:realizada|exitosa|enviada)|pago al instante|lbtr)/.test(flat);
+  const isCardPaymentDoc = /(pago de tarjeta|pago a tarjeta|pago tarjeta de credito)/.test(flat);
+  const grossInterest = labeledMoney(raw, ["inter[eé]s(?:es)? bruto", "inter[eé]s generado"]);
+  const dgiiWithholding = labeledMoney(raw, ["retenci[oó]n(?:\\s+dgii)?", "impuesto dgii"]);
+  const netInterest = labeledMoney(raw, ["inter[eé]s(?:es)? neto", "inter[eé]s acreditado", "inter[eé]s pagado"]);
+  if (!rows.length && (isTransferDoc || isCardPaymentDoc)) {
+    const principal = labeledAmount || (labeledTotal != null && realCommission != null ? labeledTotal - realCommission : labeledTotal);
+    if (principal > 0) {
+      const type = isCardPaymentDoc ? "card_payment" : "transfer";
+      const concept = isCardPaymentDoc ? `Pago tarjeta${destinationBank ? ` ${destinationBank}` : ""}`
+        : `Transferencia${destinationName ? ` a ${destinationName}` : destinationBank ? ` a ${destinationBank}` : ""}`;
       rows.push({
-        date: todayDO(), concept: "", amountCents: total, commissionCents: 0,
-        direction: "debit", type: "expense", currency, categoryId: null, categoryName: "",
-        balanceAfterCents: null, reference: "", suggestedToAccountId: null,
-        matchMovementId: null, matchLabel: "", isAccumulatedGain: false,
+        date: docDate, concept: concept.slice(0, 160), amountCents: principal,
+        commissionCents: realCommission || 0, commissionSource: realCommission != null ? "documento" : "",
+        direction: "debit", type, currency, categoryId: null, categoryName: "",
+        balanceAfterCents: closingCents, reference: docReference, suggestedToAccountId: null,
+        matchMovementId: null, matchLabel: "", destinationName, destinationBank,
+        destinationLast4: destLast4, originName, totalCents: labeledTotal,
+        isAccumulatedGain: false,
+      });
+    }
+  }
+  if (!rows.length && (grossInterest != null || netInterest != null)) {
+    const net = netInterest != null ? netInterest
+      : grossInterest != null ? grossInterest - (dgiiWithholding || 0) : null;
+    if (net > 0) {
+      rows.push({
+        date: docDate, concept: "Interés acreditado", amountCents: net, commissionCents: 0,
+        commissionSource: "", direction: "credit", type: "interest", currency,
+        categoryId: null, categoryName: "Intereses", balanceAfterCents: closingCents,
+        reference: docReference, suggestedToAccountId: null, matchMovementId: null, matchLabel: "",
+        destinationName: "", destinationBank: "", destinationLast4: "",
+        grossCents: grossInterest, withholdingCents: dgiiWithholding,
+        isAccumulatedGain: false,
+      });
+    }
+  }
+  if (!rows.length && sourceKind === "image") {
+    const total = labeledTotal || labeledAmount;
+    if (total) {
+      const lines = raw.split(/\n+/).map((x) => x.trim()).filter((x) => x.length >= 3);
+      const merchant = labeledText(raw, ["comercio", "establecimiento", "negocio"]) ||
+        lines.find((x) => !/(total|monto|fecha|referencia|comision|itbis|subtotal|balance|saldo|rd\$|us\$)/i.test(x) &&
+          /[A-Za-zÁÉÍÓÚÑáéíóúñ]{3,}/.test(x)) || "";
+      const concept = merchant.slice(0, 160);
+      rows.push({
+        date: docDate, concept, amountCents: total, commissionCents: 0, commissionSource: "",
+        direction: "debit", type: "expense", currency, categoryId: null,
+        categoryName: suggestCategoryName(concept, "expense", "debit"),
+        balanceAfterCents: null, reference: docReference, suggestedToAccountId: null,
+        matchMovementId: null, matchLabel: "", destinationName: merchant,
+        destinationBank: "", destinationLast4: "", isAccumulatedGain: false,
       });
     }
   }
@@ -1667,7 +1844,10 @@ function parseStatementText(text, sourceKind) {
   const periodDates = rows.map((r) => r.date).sort();
   return {
     bank, accountLast4, currency,
-    documentKind: sourceKind === "pdf" ? "statement" : (rows.length > 1 ? "statement" : "receipt"),
+    documentKind: isCardPaymentDoc ? "payment" : isTransferDoc ? "transfer"
+      : sourceKind === "pdf" && rows.length > 1 ? "statement"
+      : rows.length > 1 ? "statement" : "receipt",
+    reference: docReference, originName, destinationName, destinationBank,
     statementKind,
     periodStart: periodDates[0] || "", periodEnd: periodDates[periodDates.length - 1] || "",
     cutDate: "", dueDate: "",
@@ -1682,7 +1862,12 @@ function buildImportPreview(extracted, sourceKind) {
   const data = sortedVisible();
   const last4 = extracted.accountLast4;
   const bankNorm = norm(extracted.bank);
-  let suggested =
+  let suggested = null;
+  if (["transfer", "payment"].includes(extracted.documentKind) && extracted.bank) {
+    const origins = data.accounts.filter((a) => norm(a.bank) === bankNorm && a.currency === extracted.currency && a.kind !== "credit");
+    suggested = origins.length === 1 ? origins[0] : null;
+  }
+  suggested = suggested ||
     data.accounts.find((a) => last4 && a.last4 === last4 && a.currency === extracted.currency &&
       (extracted.statementKind !== "credit_card" || a.kind === "credit")) ||
     data.accounts.find((a) => last4 && a.last4 === last4) || null;
@@ -1716,12 +1901,44 @@ function buildImportPreview(extracted, sourceKind) {
         (conceptSimilar(m.concept, r.concept) || family(m.type) === family(r.type)));
     }
     if (match) used.add(match.id);
-    const fallbackCat = r.type === "fee" ? "Comisiones" : r.type === "interest" ? "Intereses"
-      : r.type === "cashback" ? "Cashback/recompensas" : "";
-    const cat = data.categories.find((c) => norm(c.name) === norm(r.categoryName || fallbackCat));
+    const wantedCat = r.categoryName || suggestCategoryName(r.concept, r.type, r.direction);
+    let cat = wantedCat ? data.categories.find((c) => norm(c.name) === norm(wantedCat) &&
+      (["income", "interest", "cashback"].includes(r.type) ? c.kind === "income"
+        : ["expense", "fee"].includes(r.type) ? c.kind === "expense" : true)) : null;
+    if (!cat && !["transfer", "card_payment"].includes(r.type)) {
+      const prior = data.movements.find((m) => m.categoryId != null && conceptSimilar(m.concept, r.concept));
+      if (prior) cat = data.categories.find((c) => c.id === prior.categoryId &&
+        (["income", "interest", "cashback"].includes(r.type) ? c.kind === "income" : c.kind === "expense")) || null;
+    }
+    let dest = null;
+    if (["transfer", "card_payment"].includes(r.type) && r.direction === "debit") {
+      dest = data.accounts.find((a) => a.id !== suggested?.id && r.destinationLast4 && a.last4 === r.destinationLast4) ||
+        data.accounts.find((a) => a.id !== suggested?.id && r.destinationBank && norm(a.bank) === norm(r.destinationBank) &&
+          (r.type === "card_payment" ? a.kind === "credit" : true) &&
+          data.accounts.filter((x) => x.id !== suggested?.id && norm(x.bank) === norm(r.destinationBank)).length === 1) ||
+        data.accounts.find((a) => a.id !== suggested?.id && r.destinationName &&
+          conceptSimilar(a.name, r.destinationName)) || null;
+    }
+    const commissionCents = r.commissionSource === "documento" ? r.commissionCents
+      : ["transfer", "card_payment", "loan_payment"].includes(r.type) && r.direction === "debit" && suggested
+        ? suggestedCommission(r.type, r.amountCents, suggested, dest)
+        : r.commissionCents || 0;
+    const reviewReasons = [];
+    if (!suggested) reviewReasons.push("cuenta");
+    if (!String(r.concept || "").trim()) reviewReasons.push("concepto");
+    if (!(r.amountCents > 0)) reviewReasons.push("monto");
+    if (!isValidDate(r.date)) reviewReasons.push("fecha");
+    if (r.currency !== extracted.currency) reviewReasons.push("moneda");
+    if (!["transfer", "card_payment"].includes(r.type) && !cat) reviewReasons.push("categoría");
+    if (["transfer", "card_payment"].includes(r.type) && r.direction === "debit" && !dest && !r.destinationName) reviewReasons.push("destino");
+    if (["transfer", "card_payment", "loan_payment"].includes(r.type) && r.direction === "debit" && !r.commissionSource && r.commissionCents === 0 && suggested?.kind !== "cash") reviewReasons.push("comisión");
     return {
       ...r,
-      categoryId: r.type === "card_payment" ? null : (cat?.id ?? null),
+      reviewReasons, reviewed: reviewReasons.length === 0,
+      commissionCents,
+      commissionSource: r.commissionSource || (commissionCents > 0 ? "banco" : ""),
+      categoryName: cat ? cat.name : "",
+      categoryId: ["card_payment", "transfer"].includes(r.type) ? null : (cat?.id ?? null),
       matchMovementId: match?.id ?? null,
       matchLabel: match
         ? (r.isAccumulatedGain && match.amountCents !== r.amountCents
@@ -1730,7 +1947,7 @@ function buildImportPreview(extracted, sourceKind) {
               ? "Cashback pendiente ya estimado · se acredita, no se duplica"
               : `Ya lo tienes: ${match.concept || "movimiento"} · ${match.date}`)
         : "",
-      toAccountId: r.suggestedToAccountId ?? null,
+      toAccountId: r.suggestedToAccountId ?? dest?.id ?? null,
       include: r.currency === extracted.currency,
     };
   });
@@ -1745,14 +1962,29 @@ function buildImportPreview(extracted, sourceKind) {
       warnings.push(`No cuadra: ${(expected / 100).toFixed(2)} ≠ ${(extracted.closingCents / 100).toFixed(2)}.`);
     }
   }
+  for (const r of rows) {
+    if (r.totalCents != null && Math.abs(r.amountCents + r.commissionCents - r.totalCents) > 1) {
+      warnings.push(`No cuadra total: ${fmt(r.amountCents + r.commissionCents, r.currency)} ≠ ${fmt(r.totalCents, r.currency)}.`);
+    }
+    if (r.grossCents != null && r.withholdingCents != null &&
+        Math.abs(r.grossCents - r.withholdingCents - r.amountCents) > 1) {
+      warnings.push("Interés no cuadra: bruto − DGII ≠ neto.");
+    }
+  }
   if (rows.some((r) => r.currency !== extracted.currency)) warnings.push("Filas en otra moneda: desmarcadas.");
   const seen = new Set();
-  if (rows.some((r) => {
-    const key = `${r.date}|${r.amountCents}|${norm(r.concept)}`;
-    if (r.amountCents > 0 && seen.has(key)) return true;
+  let hasDup = false;
+  for (const r of rows) {
+    const key = r.reference ? `ref:${r.reference}` : `${r.date}|${r.amountCents}|${norm(r.concept)}`;
+    if (r.amountCents > 0 && seen.has(key)) {
+      hasDup = true;
+      r.include = false;
+      r.reviewReasons = [...(r.reviewReasons || []), "repetida"];
+      r.reviewed = false;
+    }
     seen.add(key);
-    return false;
-  })) warnings.push("Hay filas repetidas: revisa.");
+  }
+  if (hasDup) warnings.push("Filas repetidas desmarcadas: revisa.");
   if (!rows.length && !extracted.afi?.complete) warnings.push(extracted.afi
     ? "Es AFI, pero no leí todos los datos. Completa los campos AFI."
     : sourceKind === "pdf" ? "Sin movimientos en ese PDF." : "No leí movimientos. Llena a mano.");
@@ -1764,6 +1996,10 @@ function confirmAfiStatement({ accountId, afi, source }) {
   const acc = tables.accounts.find((a) => a.id === accountId && !a._del);
   if (!acc) throw new Error("Elige la cuenta AFI.");
   if (!afi?.complete) throw new Error("Faltan fecha, cuota, cuotas o saldo AFI.");
+  const expected = Math.round((afi.unitsMicro / 1e6) * (afi.quotaValueMicro / 1e6) * 100);
+  if (Math.abs(expected - afi.balanceCents) > 5) {
+    throw new Error(`AFI no cuadra: cuotas × valor cuota = ${fmt(expected)}, no ${fmt(afi.balanceCents)}. Revisa.`);
+  }
   const current = accountBalance(acc, visible("movements"));
   const delta = afi.balanceCents - current;
   const ref = `afi-statement:${afi.date}:${afi.quotaValueMicro}:${afi.unitsMicro}`;
@@ -1806,6 +2042,15 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
   for (const r of rows) {
     coherentRow(r);
     if (!r.include || !(r.amountCents > 0)) { skipped++; continue; }
+    if (r.reviewReasons?.length && !r.reviewed) throw new Error(`Revisa antes de guardar: ${r.reviewReasons.join(", ")}.`);
+    if (!String(r.concept || "").trim() || !isValidDate(r.date)) throw new Error("Falta concepto o fecha válida.");
+    if ((r.currency ?? currency) !== acc.currency) throw new Error("Moneda distinta a la cuenta.");
+    if (r.categoryId != null) {
+      const cat = cats.find((c) => c.id === r.categoryId);
+      if (!cat) r.categoryId = null;
+      else if (["income", "interest", "cashback"].includes(r.type) && cat.kind !== "income") throw new Error("Categoría no coincide con el tipo.");
+      else if (["expense", "fee"].includes(r.type) && cat.kind !== "expense") throw new Error("Categoría no coincide con el tipo.");
+    }
     const existing = visible("movements");
     let match = r.matchMovementId
       ? existing.find((m) => m.id === r.matchMovementId && !claimed.has(m.id)) : null;
@@ -1836,7 +2081,7 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
           match.date = r.date;
           match.concept = r.concept || match.concept.replace("estimado", "aplicado");
           match.note = "Cashback acreditado según estado; sin DGII ni ingreso ordinario";
-          if (r.reference) match.bankRef = r.reference;
+          if (r.reference && !/^(client:|rec:|cashback-for:)/.test(match.bankRef || "")) match.bankRef = r.reference;
           markChanged("movements", match);
           balanceDelta += movementEffect(acc, match);
         }
@@ -1867,10 +2112,10 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
         }
       } else {
         const addCommission = !asHistory && match.affectsBalance &&
-          r.commissionCents > 0 && match.commissionCents === 0 && match.amountCents === r.amountCents;
+          r.commissionSource === "documento" && r.commissionCents !== match.commissionCents && match.amountCents === r.amountCents;
         const before = movementEffect(acc, match);
         match.confirmedBank = 1;
-        if (r.reference) match.bankRef = r.reference;
+        if (r.reference && !/^(client:|rec:|cashback-for:)/.test(match.bankRef || "")) match.bankRef = r.reference;
         if (addCommission) match.commissionCents = r.commissionCents;
         markChanged("movements", match);
         if (addCommission) balanceDelta += movementEffect(acc, match) - before;
@@ -1878,9 +2123,19 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
       confirmed++;
       continue;
     }
+    if (!asHistory && r.direction === "debit" &&
+        ["transfer", "card_payment", "loan_payment"].includes(r.type) && acc.kind !== "credit") {
+      const available = accountBalance(acc, visible("movements"));
+      const totalOut = r.amountCents + (r.commissionCents || 0);
+      if (available < totalOut) {
+        throw new Error(`${shortAccountName(acc.name)} no alcanza: tiene ${fmt(available, acc.currency)} y salen ${fmt(totalOut, acc.currency)} con comisión.`);
+      }
+    }
     const isCreditCard = acc.kind === "credit";
     const destAcc = visible("accounts").find((a) => a.id === r.toAccountId);
-    let type = classifyRow(r.concept, r.direction, isCreditCard ? "credit_card" : "account", r.type);
+    if (destAcc && destAcc.id === acc.id) throw new Error("Origen y destino son la misma cuenta.");
+    if (destAcc && destAcc.currency !== acc.currency) throw new Error("Destino en otra moneda.");
+    let type = r.type;
     if (!isCreditCard && type === "card_payment" && destAcc?.kind !== "credit") {
       type = r.direction === "credit" ? "income" : "expense";
     }
@@ -1890,7 +2145,7 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
       commissionCents: r.commissionCents || 0,
       accountId: enters ? null : acc.id,
       toAccountId: enters ? acc.id : (["transfer", "card_payment"].includes(type) ? (r.toAccountId ?? null) : null),
-      categoryId: type === "card_payment" ? null : r.categoryId,
+      categoryId: ["card_payment", "transfer"].includes(type) ? null : r.categoryId,
       debtId: null, goalId: null, concept: r.concept, note: "",
       currency: r.currency ?? currency, source, confirmedBank: 1,
       bankRef: r.reference || "", affectsBalance: asHistory ? 0 : 1,
@@ -1905,7 +2160,7 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
     inserted++;
   }
   const allIncluded = rows.every((r) => r.include);
-  if (!asHistory && reconcileClosing && allIncluded && closingCents != null) {
+  if (!asHistory && reconcileClosing && allIncluded && closingCents != null && rows.length > 1) {
     const projected = accountBalance(acc, visible("movements"));
     const diff = closingCents - projected;
     if (diff !== 0) {
@@ -3073,7 +3328,8 @@ function renderHechizo() {
     const currencyMismatch = h.rows.some((r) => r.include && selectedAccount && r.currency !== selectedAccount.currency);
     const includedCount = h.rows.filter((r) => r.include).length;
     const invalidIncluded = h.rows.some((r) => r.include &&
-      (!String(r.concept || "").trim() || r.amountCents <= 0 || !isValidDate(r.date) ||
+      ((r.reviewReasons?.length && !r.reviewed) ||
+        !String(r.concept || "").trim() || r.amountCents <= 0 || !isValidDate(r.date) ||
         (["transfer", "card_payment"].includes(r.type) && r.direction === "debit" &&
           r.toAccountId != null && r.toAccountId === Number(h.accountId))));
     const signedSum = h.rows.filter((r) => r.currency === p.currency)
@@ -3132,6 +3388,8 @@ function renderHechizo() {
               <label class="tiny dim">Concepto</label>
               <input class="concept" data-hz="concept" data-i="${i}" aria-label="Concepto del movimiento" placeholder="Ej. compra, pago, aporte" value="${esc(r.concept)}">
               <span class="small dim" style="display:block">${r.direction === "credit" ? "entra" : "sale"} · ${TYPE_LABEL[r.type]}${r.matchLabel ? ` · ${esc(r.matchLabel)}` : ""}</span>
+              ${r.reviewReasons?.length ? `<span class="small" style="display:block;color:#991b1b"><b>Revisar:</b> ${esc(r.reviewReasons.join(", "))}</span>
+              <label class="check" style="margin-top:.25rem"><input type="checkbox" data-hz="reviewed" data-i="${i}" ${r.reviewed ? "checked" : ""} aria-label="Confirmo que revisé esta fila"><span>Confirmo que lo revisé</span></label>` : ""}
             </span>
             <span><label class="tiny dim">Monto</label>
             <input class="amount" data-hz="amount" data-i="${i}" aria-label="Monto del movimiento" inputmode="decimal" placeholder="0.00" value="${r.amountCents ? toInput(r.amountCents) : ""}"></span>
@@ -3147,8 +3405,10 @@ function renderHechizo() {
             ${!selectedAccount || r.currency !== selectedAccount.currency ? `<select class="input" data-hz="currency" data-i="${i}" aria-label="Moneda del movimiento">
               <option value="DOP" ${r.currency === "DOP" ? "selected" : ""}>RD$</option>
               <option value="USD" ${r.currency === "USD" ? "selected" : ""}>US$</option></select>` : ""}
-            ${["transfer", "card_payment"].includes(r.type) ? `<input class="input" data-hz="commission" data-i="${i}" aria-label="Comisión del movimiento" inputmode="decimal" placeholder="Comisión" value="${r.commissionCents ? toInput(r.commissionCents) : ""}">` : ""}
+            ${["transfer", "card_payment", "loan_payment"].includes(r.type) ? `<input class="input" data-hz="commission" data-i="${i}" aria-label="Comisión del movimiento" inputmode="decimal" placeholder="Comisión" value="${r.commissionCents ? toInput(r.commissionCents) : ""}">` : ""}
           </div>
+          ${["transfer", "card_payment", "loan_payment"].includes(r.type) && r.direction === "debit" ? `<p class="small dim" style="margin-top:.5rem">Salen ${fmt(r.amountCents + r.commissionCents, r.currency)}${r.commissionCents ? ` (${fmt(r.amountCents, r.currency)} + ${fmt(r.commissionCents, r.currency)} comisión${r.commissionSource === "documento" ? " del documento" : " según banco"})` : " · sin comisión"}${r.reference ? ` · ref. ${esc(r.reference)}` : ""}</p>` : ""}
+          ${r.grossCents != null ? `<p class="small dim" style="margin-top:.5rem">Bruto ${fmt(r.grossCents, r.currency)} − DGII ${fmt(r.withholdingCents || 0, r.currency)} = neto ${fmt(r.amountCents, r.currency)}</p>` : ""}
           ${["transfer", "card_payment"].includes(r.type) && r.direction === "debit" ? `<div style="margin-top:.5rem">
             <select class="input" data-hz="toAccountId" data-i="${i}" aria-label="Cuenta destino">
               <option value="">Destino externo / sin cuenta</option>
@@ -3168,7 +3428,7 @@ function renderHechizo() {
         Guardar ${includedCount} movimiento${includedCount === 1 ? "" : "s"}</button>
       ${h.error ? `<p role="alert" class="warn-box">${esc(h.error)}</p>` : ""}
       ${!h.accountId ? `<p class="small dim">Elige la cuenta.</p>` : ""}
-      ${invalidIncluded ? `<p class="small dim">${h.rows.some((r) => r.include && !String(r.concept || "").trim()) ? "Falta el concepto." : h.rows.some((r) => r.include && r.amountCents <= 0) ? "Falta el monto." : h.rows.some((r) => r.include && !isValidDate(r.date)) ? "Falta la fecha." : "Revisa el destino."}</p>` : ""}
+      ${invalidIncluded ? `<p class="small dim">${h.rows.some((r) => r.include && r.reviewReasons?.length && !r.reviewed) ? "Revisa y confirma las filas marcadas." : h.rows.some((r) => r.include && !String(r.concept || "").trim()) ? "Falta el concepto." : h.rows.some((r) => r.include && r.amountCents <= 0) ? "Falta el monto." : h.rows.some((r) => r.include && !isValidDate(r.date)) ? "Falta la fecha." : "Revisa el destino."}</p>` : ""}
       <button type="button" class="btn-soft" data-action="hz-reset">Leer otro</button>
     </div>`;
   }
@@ -3196,9 +3456,14 @@ async function hechizoReadPdf() {
   renderHechizo();
   try {
     const password = $("#hz-password")?.value?.trim() || "";
-    const text = await extractPdfText(h.file, password || undefined);
+    let text = await extractPdfText(h.file, password || undefined);
     if (text.replace(/\s+/g, "").length < 80) {
-      throw new Error("PDF escaneado, sin texto. Prueba con una foto o captura.");
+      h.busy = "PDF escaneado: leyendo por OCR…";
+      renderHechizo();
+      text = await ocrScannedPdf(h.file, password || undefined, (msg) => { h.busy = msg; });
+    }
+    if (text.replace(/\s+/g, "").length < 20) {
+      throw new Error("No pude leer ese PDF. Prueba con una foto o captura.");
     }
     applyHechizoPreview(buildImportPreview(parseStatementText(text, "pdf"), "pdf"), "pdf");
   } catch (e) {
@@ -3253,7 +3518,19 @@ function bindHechizo() {
   if (imageInput) imageInput.addEventListener("change", onImage(imageInput));
   if (cameraInput) cameraInput.addEventListener("change", onImage(cameraInput));
   const accountSel = $("#hz-account");
-  if (accountSel) accountSel.addEventListener("change", () => { h.accountId = accountSel.value; renderHechizo(); });
+  if (accountSel) accountSel.addEventListener("change", () => {
+    h.accountId = accountSel.value;
+    const src = visible("accounts").find((a) => a.id === Number(h.accountId));
+    for (const row of h.rows) {
+      if (row.commissionSource !== "documento" && !row.commissionTouched &&
+          ["transfer", "card_payment", "loan_payment"].includes(row.type) && row.direction === "debit") {
+        const dst = visible("accounts").find((a) => a.id === row.toAccountId);
+        row.commissionCents = suggestedCommission(row.type, row.amountCents, src, dst);
+        row.commissionSource = row.commissionCents > 0 ? "banco" : "";
+      }
+    }
+    renderHechizo();
+  });
   const historyChk = $("#hz-history");
   if (historyChk) historyChk.addEventListener("change", () => { h.asHistory = historyChk.checked; renderHechizo(); });
   document.querySelectorAll("[data-afi]").forEach((el) => {
@@ -3277,9 +3554,10 @@ function bindHechizo() {
       if (!row) return;
       const key = el.dataset.hz;
       if (key === "include") row.include = el.checked;
+      else if (key === "reviewed") row.reviewed = el.checked;
       else if (key === "concept") row.concept = el.value;
       else if (key === "amount") row.amountCents = toCents(el.value);
-      else if (key === "commission") row.commissionCents = toCents(el.value);
+      else if (key === "commission") { row.commissionCents = toCents(el.value); row.commissionTouched = true; row.commissionSource = "manual"; }
       else if (key === "date") row.date = el.value;
       else if (key === "direction") row.direction = el.value;
       else if (key === "type") row.type = el.value;
@@ -3288,6 +3566,20 @@ function bindHechizo() {
       else if (key === "toAccountId") row.toAccountId = el.value ? Number(el.value) : null;
       else if (key === "balance") row.balanceAfterCents = el.value.trim() ? toCents(el.value) : null;
       coherentRow(row);
+      if (["concept", "type"].includes(key) && !row.categoryTouched) {
+        const wanted = suggestCategoryName(row.concept, row.type, row.direction);
+        const found = wanted ? visible("categories").find((c) => norm(c.name) === norm(wanted)) : null;
+        row.categoryId = ["transfer", "card_payment"].includes(row.type) ? null : (found?.id ?? null);
+        row.categoryName = found ? found.name : "";
+      }
+      if (key === "categoryId") row.categoryTouched = true;
+      if (["amount", "type", "toAccountId"].includes(key) && row.commissionSource !== "documento" && !row.commissionTouched &&
+          ["transfer", "card_payment", "loan_payment"].includes(row.type) && row.direction === "debit") {
+        const src = visible("accounts").find((a) => a.id === Number(h.accountId));
+        const dst = visible("accounts").find((a) => a.id === row.toAccountId);
+        row.commissionCents = suggestedCommission(row.type, row.amountCents, src, dst);
+        row.commissionSource = row.commissionCents > 0 ? "banco" : "";
+      }
       const cat = visible("categories").find((c) => c.id === row.categoryId);
       if (cat && ((["income", "interest", "cashback"].includes(row.type) && cat.kind !== "income") ||
         (["expense", "fee"].includes(row.type) && cat.kind !== "expense"))) row.categoryId = null;
@@ -3560,6 +3852,7 @@ document.addEventListener("click", async (e) => {
       case "hz-reset": openHechizo(); break;
       case "hz-confirm": {
         const p = hechizo.preview;
+        snapshotForUndo();
         const res = confirmImport({
           accountId: Number(hechizo.accountId), currency: p.currency, asHistory: hechizo.asHistory,
           closingCents: p.closingCents, periodEnd: p.periodEnd,
