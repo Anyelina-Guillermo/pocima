@@ -2174,13 +2174,57 @@ async function extractPdfText(file, password) {
   try { await pdf.destroy(); } catch { /* ya cerrado */ }
   return pages.join("\n");
 }
-async function prepareOcrTiles(file, variant = "gray") {
-  let bitmap;
+async function decodeImageSource(file) {
+  // createImageBitmap falla en algunos navegadores de teléfono aunque el
+  // JPG sea válido (o el selector entregue otro tipo): se prueba también
+  // con el tipo real según la firma del archivo y con <img>, que es la
+  // vía que el navegador usa para mostrar la foto.
+  try { return await createImageBitmap(file); } catch { /* sigue */ }
+  let blob = file;
   try {
-    bitmap = await createImageBitmap(file);
-  } catch {
-    throw new Error("Esa imagen no se pudo abrir en este navegador. Prueba JPG o PNG, o sube el PDF.");
+    const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    const ascii = String.fromCharCode(...head);
+    const mime = head[0] === 0xff && head[1] === 0xd8 ? "image/jpeg"
+      : ascii.startsWith("\x89PNG") ? "image/png"
+      : ascii.startsWith("RIFF") && ascii.slice(8, 12) === "WEBP" ? "image/webp"
+      : ascii.startsWith("GIF8") ? "image/gif"
+      : ascii.slice(4, 8) === "ftyp" && /avif|avis/.test(ascii.slice(8, 16)) ? "image/avif"
+      : ascii.slice(4, 8) === "ftyp" && /heic|heix|hevc|mif1|msf1/.test(ascii.slice(8, 16)) ? "image/heic"
+      : "";
+    if (mime && file.type !== mime) blob = new Blob([file], { type: mime });
+  } catch { /* sin firma legible */ }
+  if (blob !== file) {
+    try { return await createImageBitmap(blob); } catch { /* sigue */ }
   }
+  const loadImg = (src) => new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => (img.naturalWidth ? resolve(img) : reject(new Error("sin tamaño")));
+    img.onerror = reject;
+    img.src = src;
+  });
+  for (const candidate of [blob, file]) {
+    const url = URL.createObjectURL(candidate);
+    try {
+      const img = await loadImg(url);
+      return { width: img.naturalWidth, height: img.naturalHeight,
+        draw: img, close: () => URL.revokeObjectURL(url) };
+    } catch { URL.revokeObjectURL(url); }
+  }
+  try {
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+    const img = await loadImg(dataUrl);
+    return { width: img.naturalWidth, height: img.naturalHeight, draw: img, close: () => {} };
+  } catch { /* ningún decodificador pudo */ }
+  throw new Error("No se pudo abrir esa imagen en este navegador. Prueba otra captura o sube el PDF.");
+}
+async function prepareOcrTiles(file, variant = "gray") {
+  const bitmap = await decodeImageSource(file);
+  const source = bitmap.draw || bitmap;
   // Capturas altas: nunca escalar solo por ancho (eso crea imágenes
   // gigantes y el OCR del teléfono se cae). Se lee por mosaicos.
   let scale = Math.min(1.8, 1800 / Math.max(bitmap.width, 1), 4200 / Math.max(bitmap.height, 1));
@@ -2196,7 +2240,7 @@ async function prepareOcrTiles(file, variant = "gray") {
     canvas.width = width; canvas.height = h;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, width, h);
-    ctx.drawImage(bitmap, 0, top / scale, bitmap.width, h / scale, 0, 0, width, h);
+    ctx.drawImage(source, 0, top / scale, bitmap.width, h / scale, 0, 0, width, h);
     const img = ctx.getImageData(0, 0, width, h);
     const d = img.data;
     let lumSum = 0, lumCount = 0;
@@ -2536,10 +2580,94 @@ function coherentRow(row) {
   return row;
 }
 
+/* Lista de transacciones de la app del banco (captura): concepto y monto
+   en una línea, fecha debajo y encabezado por día. Ej. Qik:
+   "27 de Agosto / Paypal *robloxcorpo RD$ 85.39 / 27 Ago 2026".
+   Compras en positivo; pago a tarjeta y cashback en negativo (entran). */
+function parseAppListRows(raw, currency, yearGuess) {
+  const lines = String(raw || "").split(/\n+/).map((l) => l.replace(/\s+/g, " ").trim()).filter(Boolean);
+  const monthFull = { enero: 1, febrero: 2, marzo: 3, abril: 4, mayo: 5, junio: 6, julio: 7,
+    agosto: 8, septiembre: 9, setiembre: 9, octubre: 10, noviembre: 11, diciembre: 12 };
+  const headingRe = /^(\d{1,2})\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)$/i;
+  const dateLineRe = /^(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\.?\s+(\d{4})$/i;
+  const amountLineRe = /^(.+?)\s+(-)?\s*(RD[$S]|US[$S])\s*(-?[\d]{1,3}(?:[.,]\d{3})*[.,]\d{2}|-?\d+[.,]\d{2})\s*[>»›]?\s*$/i;
+  const years = lines.map((l) => (l.match(dateLineRe) || [])[3]).filter(Boolean).map(Number);
+  const year = years[0] || yearGuess;
+  const isCardList = /(pago a tarjeta|cashback)/i.test(raw);
+  const rows = [];
+  let heading = null, pending = null;
+  const flush = (date) => {
+    if (!pending) return;
+    pending.date = date || pending.date;
+    if (isValidDate(pending.date)) {
+      const prev = rows[rows.length - 1];
+      // Solape de mosaicos OCR: la misma fila dos veces seguidas.
+      if (!(prev && prev.date === pending.date && prev.amountCents === pending.amountCents &&
+          prev.direction === pending.direction && norm(prev.concept) === norm(pending.concept))) {
+        rows.push(pending);
+      }
+    }
+    pending = null;
+  };
+  for (const line of lines) {
+    const hm = line.match(headingRe);
+    if (hm) {
+      flush(heading);
+      heading = `${year}-${String(monthFull[hm[2].toLowerCase()]).padStart(2, "0")}-${String(hm[1]).padStart(2, "0")}`;
+      continue;
+    }
+    const dm = line.match(dateLineRe);
+    if (dm) {
+      const date = `${dm[3]}-${String(MONTHS_ES[dm[2].toLowerCase()]).padStart(2, "0")}-${String(dm[1]).padStart(2, "0")}`;
+      flush(date);
+      continue;
+    }
+    const am = line.match(amountLineRe);
+    if (!am) continue;
+    flush(heading);
+    let concept = am[1].replace(/[|•]+/g, " ").trim();
+    // Basura OCR del icono a la izquierda ("e", "+6", "36", "de", "Ff"…).
+    for (;;) {
+      const parts = concept.split(/\s+/);
+      if (parts.length < 2) break;
+      const first = parts[0];
+      if (/^[A-Za-zÁÉÍÓÚÑáéíóúñ]{3,}/.test(first)) break;
+      concept = parts.slice(1).join(" ");
+    }
+    concept = concept.replace(/\s+\d{9,}\b/g, "").replace(/\s*-\s*$/, "").trim().slice(0, 160);
+    if (!concept || /^(transacciones|de \d)/i.test(concept)) continue;
+    const amountCents = parseAmountToken(am[4]);
+    if (!amountCents) continue;
+    const negative = Boolean(am[2]) || /^-/.test(am[4]);
+    const direction = negative || /(pago a tarjeta|cashback|cash back)/i.test(concept) ? "credit" : "debit";
+    const type = classifyRow(concept, direction, isCardList ? "credit_card" : "account",
+      direction === "credit" ? "income" : "expense");
+    pending = {
+      date: heading || "", concept, amountCents, commissionCents: 0,
+      commissionSource: "documento", direction, type,
+      commissionReversedCents: 0, commissionMentioned: 0,
+      linkedMovementId: null, originalMovementId: null, originalType: "",
+      originalReference: "", originalDate: "",
+      currency: /^US/i.test(am[3]) ? "USD" : currency,
+      categoryId: null, categoryName: suggestCategoryName(concept, type, direction),
+      balanceAfterCents: null, reference: "", suggestedToAccountId: null,
+      matchMovementId: null, matchLabel: "", destinationName: "",
+      destinationBank: "", destinationLast4: "", isAccumulatedGain: false,
+    };
+  }
+  flush(heading);
+  const dated = rows.filter((r) => isValidDate(r.date)).length;
+  if (rows.length < 3 || dated < Math.ceil(rows.length / 2)) return null;
+  if (!/transacciones/i.test(raw) && !isCardList) return null;
+  return {
+    rows, isCard: isCardList,
+    bankHint: /pago a tarjeta\s*-\s*(cuenta d|ach)/i.test(raw) ? "Qik" : "",
+  };
+}
 function parseStatementText(text, sourceKind) {
   const raw = String(text || "");
   const flat = norm(raw);
-  const bank = detectBankName(raw);
+  let bank = detectBankName(raw);
   const labeledAccount = raw.match(/(?:n[uú]mero de cuenta|cuenta n[uú]mero|account number|cuenta compartida|cuenta estandar|producto[^\n]{0,30}cuenta[^\n]{0,30})\s*:?\s*([0-9-]{6,30})/i) ||
     raw.match(/\bcuenta\s+(\d{8,20})\b/i) || raw.match(/\bLIQ-(\d{4,})\b/i);
   const ibanAccount = raw.replace(/\s+/g, "").match(/\bDO\d{2}[A-Z]{4}(\d{10,24})\b/i);
@@ -2561,7 +2689,7 @@ function parseStatementText(text, sourceKind) {
       accumulatedGainCents: afi.gainsCents || 0, reconcileClosing: false, rows: [], afi,
     };
   }
-  const statementKind = isCard ? "credit_card" : "account";
+  let statementKind = isCard ? "credit_card" : "account";
   const currency = /(us\$|usd|dolares)/.test(flat) && !/(rd\$|dop|pesos)/.test(flat) ? "USD" : "DOP";
   const findMoney = (re) => {
     const m = raw.match(re);
@@ -2629,10 +2757,15 @@ function parseStatementText(text, sourceKind) {
   if (bdiUntil) { periodEnd = `${bdiUntil[1]}-${bdiUntil[2]}-${bdiUntil[3]}`; periodStart = `${bdiUntil[1]}-${bdiUntil[2]}-01`; }
   const yearGuess = Number((periodEnd || periodStart).slice(0, 4)) ||
     Number((raw.match(/\b(20\d{2})\b/) || [])[1] || todayDO().slice(0, 4));
-  const rows = [];
+  const appList = parseAppListRows(raw, currency, yearGuess);
+  if (appList) {
+    if (appList.isCard) statementKind = "credit_card";
+    if (!bank && appList.bankHint) bank = appList.bankHint;
+  }
+  const rows = appList ? appList.rows : [];
   const dateRe = /(\d{4})[\/\-.](\d{2})[\/\-.](\d{2})|(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?|(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\.?(?:\s+(?:de\s+)?(\d{4}))?|(\d{1,2})(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)\b/i;
   let prevBalanceCents = openingCents;
-  for (const lineRaw of raw.split(/\n+/)) {
+  for (const lineRaw of appList ? [] : raw.split(/\n+/)) {
     const line = lineRaw.replace(/\s+/g, " ").trim();
     if (line.length < 3) continue;
     const dm = line.match(dateRe);
@@ -2922,9 +3055,8 @@ function parseStatementText(text, sourceKind) {
   const periodDates = rows.map((r) => r.date).sort();
   return {
     bank, accountLast4, currency,
-    documentKind: isCardPaymentDoc ? "payment" : isTransferDoc ? "transfer"
-      : sourceKind === "pdf" && rows.length > 1 ? "statement"
-      : rows.length > 1 ? "statement" : "receipt",
+    documentKind: rows.length > 1 ? "statement"
+      : isCardPaymentDoc ? "payment" : isTransferDoc ? "transfer" : "receipt",
     reference: docReference, originName, destinationName, destinationBank,
     statementKind,
     periodStart: periodStart || periodDates[0] || "", periodEnd: periodEnd || periodDates[periodDates.length - 1] || "",
@@ -5156,7 +5288,7 @@ function renderHechizo() {
       ${p.warning ? `<p role="alert" class="warn-box">${esc(p.warning)}</p>` : ""}
       ${currencyMismatch ? `<p role="alert" class="error-box">Filas en otra moneda que ${esc(selectedAccount?.name || "")}.</p>` : ""}
       ${!balanceOk && !p.warning.includes("No cuadra") ? `<p role="alert" class="warn-box">No cuadra: ${fmt((p.openingCents ?? 0) + signedSum, p.currency)} ≠ ${fmt(p.closingCents ?? 0, p.currency)}.</p>` : ""}
-      ${h.rows.some((r) => r.matchMovementId) ? `<p class="ok-box">${h.rows.filter((r) => r.matchMovementId).length} ya registrado${h.rows.filter((r) => r.matchMovementId).length === 1 ? "" : "s"} · si cambias algo, sustituye el mismo movimiento</p>` : ""}
+      ${h.rows.some((r) => r.matchMovementId && r.include) ? `<p class="ok-box">${h.rows.filter((r) => r.matchMovementId && r.include).length} ya registrado${h.rows.filter((r) => r.matchMovementId && r.include).length === 1 ? "" : "s"} · si cambias algo, sustituye el mismo movimiento</p>` : ""}
       <div class="import-rows">
         ${h.rows.map((r, i) => `<div class="import-row ${r.matchMovementId ? "matched" : ""}">
           <div class="top">
