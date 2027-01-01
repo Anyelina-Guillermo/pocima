@@ -297,7 +297,7 @@ nav.tabs button[aria-current="true"] .pill{background:var(--pink)}
 .mt{margin-top:1rem}.mt2{margin-top:1.5rem}.mb{margin-bottom:.75rem}
 
 /* ==========================================================================
-   Responsive completo (2026-12-31, captura Brave Android de Anyelina).
+   Responsive completo (2026-12-31, captura Brave Android).
    Causa del margen muerto: rejillas con columnas 1fr cuyo mínimo automático
    es el contenido (mini saldos, botones rápidos, lista de movimientos con
    concepto nowrap) ensanchaban la página más allá del teléfono; el
@@ -491,3 +491,6 @@ main{padding-bottom:calc(8.75rem + env(safe-area-inset-bottom))}
 .pocima-notice>span:first-child{flex:0 1 auto;min-width:0;overflow-wrap:anywhere;display:flex;align-items:center;gap:.375rem}
 .pocima-notice .actions{pointer-events:auto}
 @media(max-width:380px){.pocima-notice{padding:.625rem .75rem}}
+
+/* pocima-v24-hechizo-form: vista previa sin encimes en teléfono */
+.import-row{min-width:0;overflow:hidden}.import-row .top{grid-template-columns:auto minmax(0,1fr) auto}.import-row .concept,.import-row .amount,.import-row .input{max-width:100%;box-sizing:border-box}.import-row .amount-row{flex-wrap:wrap}.import-row .check{align-items:flex-start;white-space:normal}.import-row .grid2>*{min-width:0}

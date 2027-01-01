@@ -1945,9 +1945,11 @@ window.PocimaSync = {
 function classifyRow(concept, direction, statementKind, modelType) {
   const c = norm(concept);
   if (isReversalConcept(concept)) return "reversal";
+  if (/(payment return|recompensas? qik|cashback|cash back)/.test(c)) return "cashback";
   if (isRefundConcept(concept)) return "refund";
   if (/(cargo mensual|uso de td|manejo de cuenta|comision|cargo por|mantenimiento|anualidad|impuesto|itbis|dgii|interes.*financiamiento|mora)/.test(c) && direction === "debit") return "fee";
-  if (/pago intereses|intereses cta|interes acreditado/.test(c) && direction === "credit") return "interest";
+  if (/(pago intereses|intereses cta|interes acreditado|interes pagado|capitalizacion de intereses|credito a cuenta)/.test(c) && direction === "credit") return "interest";
+  if (/(capitalizacion de intereses|impuestos? \(10%\)|impuesto sobre intereses)/.test(c) && direction === "debit") return "fee";
   if (statementKind === "credit_card") {
     if (direction === "credit" && /(cashback|cash back|recompensa)/.test(c)) return "cashback";
     if (direction === "credit" && /ajuste a favor/.test(c)) return "income";
@@ -1959,7 +1961,7 @@ function classifyRow(concept, direction, statementKind, modelType) {
   if (direction === "debit" && /(pago.*tarjeta|pago tc\b)/.test(c)) return "card_payment";
   if (direction === "debit" && /(pago.*prestamo|abono.*prestamo|cuota.*prestamo)/.test(c)) return "loan_payment";
   if (direction === "credit" && /(prestamo recibido|desembolso.*prestamo)/.test(c)) return "loan_received";
-  if (/^(transf|transferencia)\b/.test(c) || /(pago a cta\.? ?destino|transferencia recibida|pago al instante|lbtr|ach|aporte afi|aporte bdi|aporte|inversion)/.test(c)) return "transfer";
+  if (/^(transf|transferencia)\b/.test(c) || /(pago a cta\.? ?destino|transferencia recibida|pago al instante|lbtr|ach|aporte afi|aporte bdi|aporte|inversion|a mi cuenta|desde mi cuenta)/.test(c)) return "transfer";
   if (direction === "debit" && /^(banco (popular|bhd|banreservas)|retiro)/.test(c)) return "transfer";
   if (/interes/.test(c) && direction === "credit") return "interest";
   if (direction === "credit" && modelType === "expense") return "income";
@@ -1982,9 +1984,9 @@ function suggestCategoryName(concept, type, direction) {
     ["Comida", /(supermarket|supermercado|minimarket|colmado|mercado|comida|restaurante|pizzeria|burger|pollo|carne|panaderia|cafeteria|delivery|pedidosya|uber eats|bravo|jumbo|sirena|ole|plaza lama|pricesmart)/],
     ["Chucherías", /(chucheria|dulce|helado|snack|galleta|chocolate|refresco)/],
     ["Temu/compras personales", /(temu|shein|amazon|ebay|aliexpress|compra personal|tienda|mall|ropa|zapato|bolso)/],
-    ["Ocio/viajes", /(roblox|paypal|netflix|spotify|youtube|disney|hbo|cine|juego|viaje|hotel|vuelo|airbnb|ocio)/],
+    ["Ocio/viajes", /(roblox|paypal|garena|minecraft|patreon|google \*|netflix|spotify|youtube|disney|hbo|cine|juego|viaje|hotel|vuelo|airbnb|ocio)/],
     ["Transporte", /(uber|didi|taxi|gasolina|combustible|peaje|transporte|bus|metro|parqueo)/],
-    ["Familia", /(familia|mama|papa|abuela|tio|tia|hermano|hermana)/],
+    ["Familia", /\b(familia|mama|papa|abuela|tio|tia|hermano|hermana)\b/],
     ["Cargos extras", /(cargo extra|mora|penalidad|multa|recargo)/],
   ];
   for (const [name, re] of rules) if (re.test(c)) return name;
@@ -2115,8 +2117,8 @@ async function extractPdfText(file, password) {
     let cols = null;
     pages.push(sortedLines.map((parts) => {
       const words = parts.map((part) => norm(part.str));
-      const di = words.findIndex((w) => w === "debito");
-      const ci = words.findIndex((w) => w === "credito");
+      const di = words.findIndex((w) => w === "debito" || w === "retiros");
+      const ci = words.findIndex((w) => w === "credito" || w === "depositos");
       const si = words.findIndex((w) => w === "saldo" || w === "balance");
       if (di >= 0 && ci > di && si > ci) {
         const center = (part) => part.x + (part.w || 0) / 2;
@@ -2340,6 +2342,12 @@ function parseAfiStatement(text) {
   if (withholdingsCents != null && withholdingsCents === balanceCents) {
     withholdingsCents = moneyAround("retenciones");
   }
+  const aporteRows = [...clean.matchAll(/(?:aporte inicial|incremento de aportes?)\s+(-?\d[\d.,]*)/gi)]
+    .map((m) => Math.round((afiNumber(m[1]) || 0) * 100)).filter((x) => x > 0);
+  if (aporteRows.length) contributionsCents = aporteRows.reduce((a, b) => a + b, 0);
+  if (balanceCents != null && contributionsCents != null && (gainsCents == null || gainsCents === 0)) {
+    gainsCents = balanceCents - contributionsCents + (withholdingsCents || 0);
+  }
   const score = [date, quota > 0, units > 0, balanceCents != null, contributionsCents != null, gainsCents != null]
     .filter(Boolean).length;
   return {
@@ -2349,8 +2357,10 @@ function parseAfiStatement(text) {
   };
 }
 function coherentRow(row) {
-  if (isReversalConcept(row.concept) && row.type !== "cashback") row.type = "reversal";
+  if (/(payment return|recompensas? qik|cashback|cash back)/.test(norm(row.concept))) row.type = "cashback";
+  else if (isReversalConcept(row.concept) && row.type !== "cashback") row.type = "reversal";
   else if (isRefundConcept(row.concept) && row.type !== "cashback") row.type = "refund";
+  if (row.type === "cashback") row.direction = "credit";
   if (row.type === "refund") row.direction = "credit";
   if (row.type === "reversal") {
     // La dirección la manda el documento/original, no se fuerza crédito:
@@ -2377,12 +2387,13 @@ function parseStatementText(text, sourceKind) {
   const raw = String(text || "");
   const flat = norm(raw);
   const bank = detectBankName(raw);
-  const labeledAccount = raw.match(/(?:n[uú]mero de cuenta|cuenta n[uú]mero|account number)\s*:?\s*([0-9-]{6,30})/i);
+  const labeledAccount = raw.match(/(?:n[uú]mero de cuenta|cuenta n[uú]mero|account number|cuenta compartida|cuenta estandar|producto[^\n]{0,30}cuenta[^\n]{0,30})\s*:?\s*([0-9-]{6,30})/i) ||
+    raw.match(/\bcuenta\s+(\d{8,20})\b/i) || raw.match(/\bLIQ-(\d{4,})\b/i);
   const ibanAccount = raw.replace(/\s+/g, "").match(/\bDO\d{2}[A-Z]{4}(\d{10,24})\b/i);
   const last4Match = raw.match(/(?:\*{2,}|x{2,}|···|\.\.\.)\s*(\d{4})\b/) || raw.match(/(?:cuenta|tarjeta)[^\d]{0,20}(\d{4})\b/i);
   const accountDigits = (labeledAccount?.[1] || ibanAccount?.[1] || "").replace(/\D/g, "");
   const accountLast4 = accountDigits ? accountDigits.slice(-4) : (last4Match ? last4Match[1] : "");
-  const isCard = /(tarjeta de credito|credito disponible|limite de credito|pago minimo|fecha de corte)/.test(flat);
+  const isCard = /(tarjeta de credito|credito disponible|limite de credito|limite aprobado|balance al corte|monto minimo a pagar|numero de tarjeta)/.test(flat);
   const isFund = /afi|fondo/.test(flat);
   const afi = parseAfiStatement(raw);
   if (afi) {
@@ -2401,11 +2412,24 @@ function parseStatementText(text, sourceKind) {
     const m = raw.match(re);
     return m ? parseAmountToken(m[1]) : null;
   };
-  const closingCents = findMoney(/(?:saldo final(?: del periodo)?|balance actual|balance final|saldo actual|total a pagar|deuda actual)[^\d-]{0,35}(?:\[[DCS]\])?\s*(-?[\d.,]+)/i);
-  const openingCents = findMoney(/(?:saldo inicial(?: del periodo)?|balance anterior|balance inicial|saldo anterior)[^\d-]{0,35}(?:\[[DCS]\])?\s*(-?[\d.,]+)/i);
+  let closingCents = findMoney(/(?:saldo final(?: del periodo)?|balance actual|balance final|saldo actual|saldo total|total a pagar|deuda actual)[^\d-]{0,35}(?:\[[DCS]\])?\s*(-?[\d.,]+)/i);
+  let openingCents = findMoney(/(?:saldo inicial(?: del periodo)?|balance anterior|balance inicial|saldo anterior)[^\d-]{0,35}(?:\[[DCS]\])?\s*(-?[\d.,]+)/i);
   const availableCents = findMoney(/(?:credito disponible|disponible)[^\d-]{0,25}(-?[\d.,]+)/i);
-  const minimumPaymentCents = findMoney(/pago m[ií]nimo[^\d-]{0,25}(-?[\d.,]+)/i);
-  const totalPaymentCents = findMoney(/pago total[^\d-]{0,25}(-?[\d.,]+)/i);
+  let minimumPaymentCents = findMoney(/(?:pago m[ií]nimo|monto m[ií]nimo a pagar)[^\d-]{0,25}(-?[\d.,]+)/i);
+  let totalPaymentCents = findMoney(/pago total[^\d-]{0,25}(-?[\d.,]+)/i);
+  // Qik tarjeta: etiquetas en una línea y valores en la siguiente.
+  const qikHead = raw.match(/fecha l[ií]mite de pago\s+balance al corte\s+monto m[ií]nimo a pagar\s+balance al corte anterior[\s\S]{0,220}?(\d{1,2}\s+(?:ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic)[a-z]*\s+\d{4})\s+(?:RD\$\s*)?(-?[\d.,]+)\s+(?:RD\$\s*)?(-?[\d.,]+)\s+(-?[\d.,]+)/i) ||
+    raw.match(/balance al corte\s+monto m[ií]nimo a pagar\s+balance al corte anterior\s+fecha l[ií]mite de pago\s+(?:RD\$\s*)?(-?[\d.,]+)\s+(?:RD\$\s*)?(-?[\d.,]+)\s+(-?[\d.,]+)\s+(\d{1,2}\s+(?:ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic)[a-z]*\s+\d{4})/i);
+  let qikDueDate = "";
+  if (qikHead) {
+    const vals = qikHead.slice(1).filter((x) => /^-?[\d.,]+$/.test(x));
+    qikDueDate = qikHead.slice(1).find((x) => /\d{4}/.test(x) && /[a-z]/i.test(x)) || "";
+    if (vals.length >= 3) { closingCents = parseAmountToken(vals[0]); minimumPaymentCents = parseAmountToken(vals[1]); openingCents = parseAmountToken(vals[2]); totalPaymentCents = closingCents; }
+  }
+  const bdiSummary = raw.match(/saldo anterior\s+total retiros[^\n]*saldo total\s+(?:\[[DCS]\])?(-?[\d.,]+)\s+(?:\[[DCS]\])?(-?[\d.,]+)\s+(?:\[[DCS]\])?(-?[\d.,]+)\s+(?:\[[DCS]\])?(-?[\d.,]+)/i);
+  if (bdiSummary) { openingCents = parseAmountToken(bdiSummary[1]); closingCents = parseAmountToken(bdiSummary[4]); }
+  const qikBalance = raw.match(/balance al \d{2}-\d{2}-\d{4}[\s\S]{0,180}?RD\$\s*(-?[\d.,]+)/i);
+  if (closingCents == null && qikBalance) closingCents = parseAmountToken(qikBalance[1]);
   const gainCents = findMoney(/(?:ganancia|rendimiento)(?:\s+acumulad[oa])?[^\d-]{0,25}(-?[\d.,]+)/i) || 0;
   const unitsMatch = raw.match(/cuotas?[^\d]{0,20}([\d.,]+)/i);
   const quotaMatch = raw.match(/valor cuota[^\d]{0,20}([\d.,]+)/i);
@@ -2422,10 +2446,25 @@ function parseStatementText(text, sourceKind) {
     parseSpanishDate((raw.match(/resumen entre\s*:?\s*([^\n]+)/i) || [])[1]);
   const periodEndLabel = parseSpanishDate((raw.match(/hasta\s*:?\s*([^\n]+)/i) || [])[1]) ||
     parseSpanishDate(((raw.match(/resumen entre\s*:?\s*[^\n]*?[-–]\s*([^\n]+)/i) || [])[1]));
-  const yearGuess = Number((periodStartLabel || periodEndLabel).slice(0, 4)) ||
+  let periodStart = periodStartLabel, periodEnd = periodEndLabel;
+  const monthNum = (x) => MONTHS_ES[norm(x).slice(0, 3)];
+  const per = raw.match(/per[ií]odo\s*:?\s*(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\s*-\s*(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\s+(\d{4})/i);
+  if (per) {
+    periodStart = `${per[5]}-${String(monthNum(per[2])).padStart(2, "0")}-${String(per[1]).padStart(2, "0")}`;
+    periodEnd = `${per[5]}-${String(monthNum(per[4])).padStart(2, "0")}-${String(per[3]).padStart(2, "0")}`;
+  }
+  const perMonths = raw.match(/per[ií]odo\s*:?\s*(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\s+(\d{4})\s*-\s*(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\s+(\d{4})/i);
+  if (perMonths) {
+    const sm = monthNum(perMonths[1]), em = monthNum(perMonths[3]);
+    periodStart = `${perMonths[2]}-${String(sm).padStart(2, "0")}-01`;
+    periodEnd = `${perMonths[4]}-${String(em).padStart(2, "0")}-${String(new Date(Date.UTC(+perMonths[4], em, 0)).getUTCDate()).padStart(2, "0")}`;
+  }
+  const bdiUntil = raw.match(/fecha hasta\s+(\d{4})\/(\d{2})\/(\d{2})/i);
+  if (bdiUntil) { periodEnd = `${bdiUntil[1]}-${bdiUntil[2]}-${bdiUntil[3]}`; periodStart = `${bdiUntil[1]}-${bdiUntil[2]}-01`; }
+  const yearGuess = Number((periodStart || periodEnd).slice(0, 4)) ||
     Number((raw.match(/\b(20\d{2})\b/) || [])[1] || todayDO().slice(0, 4));
   const rows = [];
-  const dateRe = /(\d{4})-(\d{2})-(\d{2})|(\d{1,2})[\/\-.](\d{1,2})(?:[\/\-.](\d{2,4}))?|(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\.?(?:\s+(?:de\s+)?(\d{4}))?/i;
+  const dateRe = /(\d{4})[\/\-.](\d{2})[\/\-.](\d{2})|(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?|(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\.?(?:\s+(?:de\s+)?(\d{4}))?/i;
   let prevBalanceCents = openingCents;
   for (const lineRaw of raw.split(/\n+/)) {
     const line = lineRaw.replace(/\s+/g, " ").trim();
@@ -2433,12 +2472,28 @@ function parseStatementText(text, sourceKind) {
     const dm = line.match(dateRe);
     const isSummary = /^(cuenta estandar|resumen entre|saldo (inicial|final)|total de (debitos|creditos)|monto en transito|fecha referencia)/i.test(norm(line));
     if (!dm) {
+      const splitAmt = line.match(/^(capitalizacion de intereses|impuesto sobre intereses|impuestos? \(10%\))\s+(?:\[([DCS])\])?\s*(-?[\d.,]+)(?:\s+(?:\[S\])?\s*(-?[\d.,]+))?$/i);
+      if (splitAmt && rows.length) {
+        const amt = parseAmountToken(splitAmt[3]);
+        const dir = splitAmt[2] === "C" ? "credit" : "debit";
+        const concept = dir === "debit" ? "Impuesto DGII sobre intereses" : splitAmt[1].replace(/\s+/g, " ");
+        const type = classifyRow(concept, dir, statementKind, dir === "credit" ? "income" : "expense");
+        rows.push({ date: rows[rows.length - 1].date, concept, amountCents: amt, commissionCents: 0,
+          commissionSource: "documento", direction: dir, type, commissionReversedCents: 0, commissionMentioned: 0,
+          linkedMovementId: null, originalMovementId: null, originalType: "", originalReference: "", originalDate: "",
+          currency, categoryId: null, categoryName: suggestCategoryName(concept, type, dir),
+          balanceAfterCents: splitAmt[4] ? parseAmountToken(splitAmt[4]) : null, reference: "",
+          suggestedToAccountId: null, matchMovementId: null, matchLabel: "", destinationName: "",
+          destinationBank: "", destinationLast4: "", isAccumulatedGain: false });
+        if (splitAmt[4]) prevBalanceCents = parseAmountToken(splitAmt[4]);
+        continue;
+      }
       // Concepto partido en otra línea (ej. "OLE BSANTO DOMINGODO",
       // "POR USO DE TD", "AHORROS"): se une a la fila anterior.
       if (rows.length && !isSummary && !/^(estado de cuenta|pagina|desde|hasta|numero de cuenta|tipo de cuenta)/i.test(norm(line)) &&
           !/^\d{1,2}\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic)/i.test(line)) {
         const extra = line.replace(/\[[DCS]\]-?[\d.,]+/g, "").trim();
-        if (extra && extra.length <= 80 && !rows[rows.length - 1].concept.endsWith(extra)) {
+        if (extra && extra.length <= 80 && !/(www\.|qik banco|informacion adicional|definiciones|tasas|balance promedio|recompensas qik|fecha entrada|continuacion de detalles|saldo anterior|favor verificar|disponible|cheques|fondos|saldo promedio|notas de|resumen|compras y retiros|el valor del cashback|evita cargos|evitar afectar)/i.test(norm(extra)) && !rows[rows.length - 1].concept.endsWith(extra)) {
           rows[rows.length - 1].concept = `${rows[rows.length - 1].concept} ${extra}`.slice(0, 160);
           const r = rows[rows.length - 1];
           r.type = classifyRow(r.concept, r.direction, statementKind, r.direction === "credit" ? "income" : "expense");
@@ -2457,7 +2512,8 @@ function parseStatementText(text, sourceKind) {
       date = `${dm[9] || yearGuess}-${String(MONTHS_ES[dm[8].toLowerCase()]).padStart(2, "0")}-${String(dm[7]).padStart(2, "0")}`;
     }
     if (!isValidDate(date)) continue;
-    if (periodStartLabel && (date < periodStartLabel || date > periodEndLabel)) continue;
+    if (periodStart && periodEnd && (date < periodStart || date > periodEnd)) continue;
+    if (/^(fecha limite|balance al corte|resumen de lo|compras y retiros|informacion adicional|definiciones|tasas|saldo inicial|saldo anterior)/i.test(norm(line))) continue;
     const rest = line.slice(dm.index + dm[0].length).trim();
     const amounts = [...rest.matchAll(/(\[D\]|\[C\]|\[S\])?\s*(-?[\d]{1,3}(?:[.,]\d{3})*[.,]\d{2}|-?\d+[.,]\d{2})(?:\s*(CR|DR)|([+-]))?/gi)];
     if (!amounts.length) continue;
@@ -2486,14 +2542,23 @@ function parseStatementText(text, sourceKind) {
     let reference = "";
     const refMatch = concept.match(/^(\d{5,12})\s+(.+)$/);
     if (refMatch) { reference = refMatch[1]; concept = refMatch[2]; }
-    concept = concept.replace(/^(RD\$|US\$|\$)\s*/i, "")
+    const tailRef = concept.match(/^(.+?)\s+(\d{5,12})$/);
+    if (!reference && tailRef && /(trf|ach|pago de tarjeta)/i.test(concept)) { concept = tailRef[1]; reference = tailRef[2]; }
+    concept = concept.replace(/\s+(www\.[^\s]+|av\. john f\. kennedy.*|monto de cuotas vencidas:.*|tasa anual efectiva.*|emitido por.*|fecha descripcion.*|debitos creditos tasa.*|codigo cash\..*|bancos\. impuestos.*)$/i, "").trim();
+    concept = concept.replace(/^\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}\s+/, "")
+      .replace(/\s*-?\s*(RD\$|US\$|\$)\s*$/i, "")
+      .replace(/^(RD\$|US\$|\$)\s*/i, "")
       .replace(/^ND\s+/i, "").replace(/^N\/D\s+/i, "")
       .replace(/\s*\+?\d{9,}\b/g, "").replace(/:\s*$/, "").trim().slice(0, 160);
     if (!concept || /^(balance|saldo|total|subtotal|pago minimo|pago total|disponible|limite)/i.test(concept)) continue;
     const tail = rest.slice(conceptEnd);
     const cNorm = norm(concept);
     const reversalRow = isReversalConcept(concept);
+    const signedTok = marked.length ? marked.find((a) => a[1] === "[D]" || a[1] === "[C]")?.[2]
+      : amounts.length >= 2 ? amounts[amounts.length - 2][2] : amounts[amounts.length - 1][2];
     let direction = columnDirection || "debit";
+    if (!columnDirection && /^-/.test(String(signedTok || "").trim())) direction = statementKind === "credit_card" ? "credit" : "debit";
+    else if (!columnDirection && statementKind !== "credit_card" && /(^|\s)(a mi cuenta|desde mi cuenta|interes pagado|credito a cuenta)/.test(norm(line)) && !/^-/.test(String(signedTok || "").trim())) direction = "credit";
     if (!columnDirection && balanceAfterCents != null && prevBalanceCents != null) {
       const delta = balanceAfterCents - prevBalanceCents;
       if (Math.abs(Math.abs(delta) - amountCents) <= 1 && delta !== 0) {
@@ -2533,7 +2598,8 @@ function parseStatementText(text, sourceKind) {
       currency: /US\$/i.test(line) ? "USD" : currency,
       categoryId: null, categoryName: suggestCategoryName(concept, type, direction), balanceAfterCents,
       reference: reference || extractReference(line), suggestedToAccountId: null, matchMovementId: null, matchLabel: "",
-      destinationName: isAtm ? "Efectivo" : "", destinationBank: "", destinationLast4: "",
+      destinationName: isAtm ? "Efectivo" : "", destinationBank: "",
+      destinationLast4: (concept.match(/(?:a|desde) mi cuenta\s+(\d{4})/i) || [])[1] || "",
       isAccumulatedGain: false,
     });
     if (balanceAfterCents != null) prevBalanceCents = balanceAfterCents;
@@ -2669,7 +2735,12 @@ function parseStatementText(text, sourceKind) {
       (r.type === "interest" && /(ganancia|rendimiento)/i.test(r.concept) &&
         (gainCents === r.amountCents || /acumulad/i.test(r.concept)));
   }
+  for (const r of rows) r.concept = r.concept.replace(/\s+(www\.[^\s]+|av\. john f\. kennedy.*|monto de cuotas vencidas:.*|tasa anual efectiva.*|emitido por.*)$/i, "").trim();
   rows.forEach(coherentRow);
+  if (openingCents == null && closingCents != null && rows.length > 1 && statementKind === "account") {
+    const signed = rows.reduce((sum, r) => sum + (r.direction === "credit" ? r.amountCents : -(r.amountCents + r.commissionCents)), 0);
+    openingCents = closingCents - signed;
+  }
   const periodDates = rows.map((r) => r.date).sort();
   return {
     bank, accountLast4, currency,
@@ -2678,8 +2749,8 @@ function parseStatementText(text, sourceKind) {
       : rows.length > 1 ? "statement" : "receipt",
     reference: docReference, originName, destinationName, destinationBank,
     statementKind,
-    periodStart: periodStartLabel || periodDates[0] || "", periodEnd: periodEndLabel || periodDates[periodDates.length - 1] || "",
-    cutDate: "", dueDate: "",
+    periodStart: periodStart || periodDates[0] || "", periodEnd: periodEnd || periodDates[periodDates.length - 1] || "",
+    cutDate: periodEnd || "", dueDate: parseSpanishDate(qikDueDate),
     openingCents, closingCents, minimumPaymentCents, totalPaymentCents, availableCents,
     fundUnitsMicro, quotaValueMicro, accumulatedGainCents: gainCents,
     reconcileClosing: sourceKind === "pdf" || (openingCents != null && closingCents != null),
@@ -2922,6 +2993,16 @@ function buildImportPreview(extracted, sourceKind) {
     }
     return out;
   });
+  // BDI: segunda fila TRF ACH mismo ref = comisión 0.20% del pago tarjeta.
+  for (let i = rows.length - 1; i > 0; i--) {
+    const r = rows[i], prev = rows[i - 1];
+    if (r.type === "card_payment" && prev.type === "card_payment" && r.date === prev.date &&
+        r.reference && r.reference === prev.reference && r.amountCents < prev.amountCents &&
+        Math.abs(r.amountCents - Math.round(prev.amountCents * 0.002)) <= 1) {
+      prev.commissionCents = r.amountCents; prev.commissionSource = "documento";
+      rows.splice(i, 1);
+    }
+  }
   // Original en el mismo estado: aún no está guardado, pero al confirmar
   // se enlaza con la fila que se inserte de este mismo lote.
   for (const r of rows) {
