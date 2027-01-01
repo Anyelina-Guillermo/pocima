@@ -481,3 +481,8 @@ main{padding-bottom:calc(8.75rem + env(safe-area-inset-bottom))}
 @media(max-width:380px){
   .mov{column-gap:.375rem;padding:.75rem .625rem}
 }
+
+/* Avisos flotantes: visibles donde esté, ancho según texto, 4 segundos */
+.banner{position:fixed;left:50%;bottom:6.25rem;transform:translateX(-50%);z-index:80;width:max-content;max-width:calc(100vw - 2rem);margin:0;box-shadow:var(--shadow-sm);flex-wrap:nowrap}
+.banner>span:first-child{flex:0 1 auto;min-width:0;overflow-wrap:anywhere}
+@media(max-width:380px){.banner{bottom:5.75rem;padding:.625rem .75rem}}

@@ -112,6 +112,7 @@ let tables = emptyTables();
 let queue = []; // [{table, id, clientRef, queuedAt}] pendientes de subir a Firestore
 let notice = "";
 let noticeKind = "ok";
+let noticeTimer = null;
 let undoSnapshot = null;
 let tab = "inicio";
 let month = todayDO().slice(0, 7);
@@ -400,6 +401,13 @@ function doUndo() {
 function setNotice(msg, kind = "ok") {
   notice = msg;
   noticeKind = kind;
+  if (noticeTimer) clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => {
+    notice = "";
+    undoSnapshot = null;
+    noticeTimer = null;
+    render();
+  }, 4000);
 }
 
 /* ---------- Cálculos (mismas reglas que la app de Muse) ---------- */
@@ -614,8 +622,11 @@ function recurrentKind(r, data) {
 }
 const RECURRENT_KIND_LABEL = { gasto: "Gasto", ahorro: "Ahorro", mover: "Mover", entra: "Entra" };
 
-/* Saldos de HOY no cambian al navegar meses; Entró/Salió son del mes visto.
-   Te queda = líquido de hoy − compromisos vencidos o del mes actual. */
+/* Mes actual/futuro: saldos de hoy. Mes pasado: cierre de ese mes
+   (movimientos no históricos hasta su último día), para que un ingreso
+   de enero no infle diciembre. El líquido de cierre pasa al mes siguiente
+   porque los saldos actuales parten de él. Entró/Salió: flujo no histórico
+   del mes visto. Te queda actual = líquido − compromisos de este mes. */
 function deriveState(monthStr) {
   migrateRefunds();
   const data = sortedVisible();
@@ -736,8 +747,26 @@ function deriveState(monthStr) {
     .reduce((s, a) => s + Math.max(0, a.balanceCents), 0);
   const creditAvailableDopCents = accounts.filter((a) => a.currency === "DOP" && a.kind === "credit")
     .reduce((s, a) => s + Math.max(0, a.availableCents), 0);
+  const isPastMonth = monthStr < currentMonth;
+  const monthEnd = `${monthStr}-31`;
+  const closingAccounts = isPastMonth ? accounts.map((a) => {
+    const closingBalanceCents = a.openingCents + data.movements
+      .filter((m) => m.date <= monthEnd)
+      .reduce((sum, m) => sum + movementEffect(a, m), 0);
+    const ceiling = a.adjustedLimitCents > 0 ? a.adjustedLimitCents : a.creditLimitCents;
+    return { ...a, balanceCents: closingBalanceCents,
+      availableCents: a.kind === "credit" ? ceiling - Math.max(0, closingBalanceCents) : 0 };
+  }) : accounts;
+  const closingLiquidDopCents = closingAccounts.filter((a) => a.currency === "DOP" && ["cash", "savings", "checking"].includes(a.kind))
+    .reduce((s, a) => s + a.balanceCents, 0);
+  const closingInvestedDopCents = closingAccounts.filter((a) => a.currency === "DOP" && a.kind === "investment")
+    .reduce((s, a) => s + a.balanceCents, 0);
+  const closingCreditDebtDopCents = closingAccounts.filter((a) => a.currency === "DOP" && a.kind === "credit")
+    .reduce((s, a) => s + Math.max(0, a.balanceCents), 0);
+  const closingCreditAvailableDopCents = closingAccounts.filter((a) => a.currency === "DOP" && a.kind === "credit")
+    .reduce((s, a) => s + Math.max(0, a.availableCents), 0);
   return {
-    today, month: monthStr, accounts, categories: data.categories, movements: data.movements,
+    today, month: monthStr, accounts, closingAccounts, categories: data.categories, movements: data.movements,
     recurrents: data.recurrents, debts, goals,
     summary: {
       incomeCents, expenseCents, pendingCents, pendingCount: pending.length,
@@ -746,8 +775,11 @@ function deriveState(monthStr) {
       projectedIncomeCents: projectedIncome.reduce((s, p) => s + p.amountCents, 0),
       projectedIncomeCount: projectedIncome.length,
       activeDebtCents: debts.filter((d) => d.status !== "settled").reduce((s, d) => s + Math.max(0, d.balanceCents), 0),
-      leftCents: liquidDopCents - pendingCents,
-      liquidDopCents, investedDopCents, creditDebtDopCents, creditAvailableDopCents,
+      leftCents: (isPastMonth ? closingLiquidDopCents : liquidDopCents) - pendingCents,
+      liquidDopCents: isPastMonth ? closingLiquidDopCents : liquidDopCents,
+      investedDopCents: isPastMonth ? closingInvestedDopCents : investedDopCents,
+      creditDebtDopCents: isPastMonth ? closingCreditDebtDopCents : creditDebtDopCents,
+      creditAvailableDopCents: isPastMonth ? closingCreditAvailableDopCents : creditAvailableDopCents,
     },
   };
 }
@@ -3233,9 +3265,10 @@ function upcomingHtml(data) {
 
 function calderoHtml(data) {
   const currentMonth = data.today.slice(0, 7);
-  const credit = data.accounts.find((a) => a.kind === "credit");
-  const afi = data.accounts.find((a) => /afi/i.test(a.name));
-  const bdi = data.accounts.find((a) => /bdi/i.test(a.name));
+  const shownAccounts = month < currentMonth ? data.closingAccounts : data.accounts;
+  const credit = shownAccounts.find((a) => a.kind === "credit");
+  const afi = shownAccounts.find((a) => /afi/i.test(a.name));
+  const bdi = shownAccounts.find((a) => /bdi/i.test(a.name));
   const reto = data.goals.find((g) => /reto/i.test(g.name));
   const potionCurrent = (afi?.balanceCents ?? 0) + (bdi?.balanceCents ?? 0) || data.summary.investedDopCents;
   const potionMonthly = data.goals.filter((g) => /afi|bdi/i.test(g.name)).reduce((s, g) => s + g.monthlyCents, 0);
@@ -4904,7 +4937,7 @@ document.addEventListener("click", async (e) => {
     switch (action) {
       case "goto": tab = btn.dataset.tab; sheetHtml = ""; render(); break;
       case "month": month = shiftMonth(month, Number(btn.dataset.delta)); render(); break;
-      case "dismiss-notice": notice = ""; undoSnapshot = null; render(); break;
+      case "dismiss-notice": notice = ""; undoSnapshot = null; if (noticeTimer) clearTimeout(noticeTimer); noticeTimer = null; render(); break;
       case "undo": doUndo(); break;
       case "close-sheet": hechizo = null; closeSheet(); break;
       case "install":
