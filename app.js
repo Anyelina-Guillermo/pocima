@@ -3251,10 +3251,7 @@ function calderoHtml(data) {
     <div class="hero">
       <p class="kicker">${icon("sparkle", 18)} Te queda</p>
       <p class="left ${s.leftCents < 0 ? "neg" : ""}">${fmt(s.leftCents)}</p>
-      ${s.pendingCount > 0 ? `<p class="small dim" style="margin-top:.5rem">${month === currentMonth
-        ? `Líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} de este mes (${fmt(s.pendingCents)})`
-        : `Hoy: líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} de ${monthNameOnly(currentMonth)} (${fmt(s.pendingCents)})`}</p>` : ""}
-      ${month > currentMonth && (s.projectedPendingCount > 0 || s.projectedIncomeCount > 0) ? `<p class="small dim">Proyección ${monthNameOnly(month)}:${s.projectedIncomeCount > 0 ? ` entra ${fmt(s.projectedIncomeCents)} ·` : ""}${s.projectedPendingCount > 0 ? ` compromisos ${fmt(s.projectedPendingCents)} ·` : ""} sin restar hoy</p>` : ""}
+      ${month === currentMonth && s.pendingCount > 0 ? `<p class="small dim" style="margin-top:.5rem">Líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} de este mes (${fmt(s.pendingCents)})</p>` : ""}
       <div class="flow-grid">
         <button type="button" class="flow in" data-action="goto" data-tab="movimientos">
           <span class="lbl green">${icon("income", 20)} Entró</span><span class="amt green">${fmt(s.incomeCents)}</span>

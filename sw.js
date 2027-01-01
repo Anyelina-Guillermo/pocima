@@ -1,6 +1,6 @@
 // Service worker de Pócima: cáscara en caché para abrir en frío sin internet.
 // Los datos NO van aquí: viven en el almacenamiento local y en Firestore.
-const CACHE = "pocima-v17-espacios";
+const CACHE = "pocima-v18-te-queda-mes-actual";
 const SHELL = [
   "./",
   "./index.html",
