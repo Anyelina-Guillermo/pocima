@@ -215,8 +215,8 @@ button.card{text-align:left;border:0;width:100%}
 .mov{display:flex;align-items:center;gap:.5rem;border-bottom:1px solid var(--border);padding:.75rem 1rem}
 .mov:last-child{border-bottom:0}
 .mov .main{flex:1;min-width:0;border:0;background:transparent;text-align:left;padding:0;min-height:0}
-.mov .concept{display:-webkit-box;font-weight:600;overflow:hidden;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere;line-height:1.3}
-.mov .meta{display:block;font-size:.8125rem;color:var(--dim);line-height:1.375}
+.mov .concept{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.3}
+.mov .meta{display:block;font-size:.8125rem;color:var(--dim);line-height:1.375;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mov .amt{font-weight:700;white-space:nowrap}
 .empty{border-radius:24px;background:var(--surface);padding:1.25rem;color:var(--dim)}
 
@@ -327,7 +327,7 @@ main p,main h2,main h3,main span,main button{overflow-wrap:break-word}
 .mov{max-width:100%}
 .mov .main{flex:1 1 auto;min-width:0}
 .mov .concept{max-width:100%}
-.mov .meta{overflow-wrap:anywhere}
+.mov .meta{max-width:100%}
 .mov .amt{flex:none;text-align:right}
 .up-item{max-width:100%}
 .up-item>span:first-child{flex:1 1 auto;min-width:0}
@@ -398,12 +398,30 @@ table{display:block;max-width:100%;overflow-x:auto}
 .fold-head{align-items:center}
 .fold-arrow{margin-left:.35rem;transition:transform .2s;color:var(--dim);flex:none}
 .fold:not([open]) .fold-arrow{transform:rotate(-90deg)}
-.to-top{position:fixed;right:1rem;bottom:calc(5.5rem + env(safe-area-inset-bottom));z-index:45;width:2.75rem;height:2.75rem;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--petrol);font-size:1.25rem;font-weight:800;box-shadow:0 4px 16px rgba(0,0,0,.15);opacity:0;pointer-events:none;transform:translateY(.5rem);transition:opacity .2s,transform .2s}
+.to-top{position:fixed;left:1rem;bottom:calc(5.5rem + env(safe-area-inset-bottom));z-index:45;width:2.75rem;height:2.75rem;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--petrol);font-size:1.25rem;font-weight:800;box-shadow:0 4px 16px rgba(0,0,0,.15);opacity:0;pointer-events:none;transform:translateY(.5rem);transition:opacity .2s,transform .2s}
 .to-top.show{opacity:1;pointer-events:auto;transform:none}
 
 /* Placeholder difuminado: 0.00/Ej… no es valor; al teclear se reemplaza. */
 input::placeholder,textarea::placeholder{color:var(--dim);opacity:.45}
 
-/* Flecha subir: reserva canal a la derecha para no tapar monto ni papelera */
-body.has-to-top .mov{padding-right:4.25rem}
-.mov{transition:padding-right .2s}
+/* Flecha subir: flotante fija, NUNCA reserva canal ni cambia el ancho
+   del contenido al bajar (eso estrechaba las filas y deformaba el texto). */
+/* Fila de movimiento en teléfono: concepto flexible a todo el ancho útil,
+   monto ordenado debajo (no aplasta el texto), papelera accesible a la
+   derecha. Concepto hasta 2 líneas legible; completo al tocar/editar. */
+@media(max-width:640px){
+  .mov{display:grid;grid-template-columns:1.5rem minmax(0,1fr) 2.25rem;
+    grid-template-areas:"ic main del" "ic amt del";align-items:start;column-gap:.5rem;row-gap:.1rem}
+  .mov>.icon{grid-area:ic;margin-top:.15rem}
+  .mov .main{grid-area:main;min-width:0}
+  .mov .amt{grid-area:amt;text-align:left;white-space:nowrap;margin-top:.1rem}
+  .mov .del-wrap{grid-area:del;justify-self:end}
+  .mov .concept{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mov .meta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+}
+/* Tarjetas Cofres/Tesoro/Mapa: botones editar/papelera nunca fuera de
+   pantalla; el nombre encoge y parte, los botones no se aplastan. */
+.card>div,.cat>div{max-width:100%}
+.card>div>*:first-child,.cat>div>*:first-child{min-width:0;flex:1 1 auto}
+.card>div>*:last-child,.cat>div>*:last-child{flex:none}
+.card h3,.cat .bold{overflow-wrap:anywhere;min-width:0}

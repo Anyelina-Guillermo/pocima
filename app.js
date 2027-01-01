@@ -1213,6 +1213,7 @@ function importBackupText(text) {
     if (ids.size !== t[name].length) throw new Error("Respaldo dañado: ids repetidos.");
   }
   snapshotForUndo();
+  if (FB.user?.uid) setLocalOwner(FB.user.uid); // importación explícita de esta cuenta
   // Importación = lote inicial permitido, marcado como importación en
   // meta/settings. Solo se escriben registros que cambian de verdad:
   // importar el mismo respaldo dos veces no duplica ni reescribe nada.
@@ -1337,7 +1338,60 @@ async function refreshAfi() {
 const FB = {
   configured: false, user: null, auth: null, db: null, mods: null,
   syncing: false, lastSync: "", error: "", adapter: null, metaKnown: false, pendingMergeUid: "",
+  authKnown: false,
 };
+/* Seguridad: sin sesión la app se ve en blanco (solo Entrar/Crear cuenta);
+   los datos locales se preservan pero NO se renderizan. La sesión ya
+   iniciada se recuerda en el teléfono para entrar sin internet; cerrar
+   sesión borra ese recuerdo y bloquea de inmediato. */
+const SESSION_KEY = "pocima-sesion-v1";
+const savedSession = (() => { try { return JSON.parse(localStorage.getItem(SESSION_KEY) || "null"); } catch { return null; } })();
+const isLocked = () => !FB.user && !savedSession?.uid;
+/* Aislamiento por cuenta: los datos locales tienen dueño (uid). Otra
+   cuenta nunca ve ni mezcla datos ajenos: al cambiar, lo del dueño
+   anterior se guarda aparte y esta cuenta abre en blanco o con lo suyo.
+   Datos sin dueño NO se asignan solos a una cuenta nueva: reclamo
+   explícito confirmado o empezar en blanco (quedan guardados aparte). */
+const OWNER_KEY = "pocima-dueno-v1";
+let pendingClaimUid = "";
+const localOwner = () => { try { return localStorage.getItem(OWNER_KEY) || ""; } catch { return ""; } };
+const setLocalOwner = (uid) => { try { localStorage.setItem(OWNER_KEY, uid || ""); } catch { /* idem */ } };
+const hasLocalData = () => tables.accounts.some((r) => !r._del) || tables.movements.some((r) => !r._del);
+function stashLocal(key) {
+  try {
+    localStorage.setItem(`${STATE_KEY}:${key}`, JSON.stringify(tables));
+    localStorage.setItem(`${QUEUE_KEY}:${key}`, JSON.stringify(queue));
+  } catch { /* lleno */ }
+}
+function loadStash(key) {
+  tables = emptyTables(); queue = [];
+  try {
+    const raw = localStorage.getItem(`${STATE_KEY}:${key}`);
+    if (raw) { const p = JSON.parse(raw); for (const t of TABLES) tables[t] = Array.isArray(p[t]) ? p[t] : []; }
+    const q = JSON.parse(localStorage.getItem(`${QUEUE_KEY}:${key}`) || "[]");
+    if (Array.isArray(q)) queue = q;
+  } catch { /* en blanco */ }
+  migrateRefunds();
+}
+function activateUser(user) {
+  if (!user?.uid) return;
+  const owner = localOwner();
+  if (owner === user.uid) { pendingClaimUid = ""; prepareMergeForUser(user); return; }
+  if (!owner && hasLocalData()) { pendingClaimUid = user.uid; return; } // reclamo explícito
+  if (owner && owner !== user.uid) stashLocal(owner);
+  loadStash(user.uid);
+  setLocalOwner(user.uid);
+  pendingClaimUid = "";
+  saveLocal();
+  prepareMergeForUser(user);
+}
+function rememberSession(user) {
+  try {
+    if (user?.uid) localStorage.setItem(SESSION_KEY, JSON.stringify({ uid: user.uid, email: user.email || "" }));
+    else localStorage.removeItem(SESSION_KEY);
+  } catch { /* sin almacenamiento */ }
+  if (savedSession) { savedSession.uid = user?.uid || ""; savedSession.email = user?.email || ""; }
+}
 const SYNC_CURSOR_KEY = "pocima-sync-cursor-v1";
 const MERGED_UIDS_KEY = "pocima-merged-uids-v1";
 let syncCursorMs = 0;
@@ -1360,7 +1414,7 @@ function mergedUids() {
    servidor tiene algo más nuevo, gana ese y no se borra nada local.
    Idempotente: repetir login/sync no duplica. */
 function prepareMergeForUser(user) {
-  if (!user?.uid) return;
+  if (!user?.uid || localOwner() !== user.uid) return; // nunca datos ajenos/sin reclamar
   loadSyncCursor(user.uid);
   FB.pendingMergeUid = mergedUids().includes(user.uid) ? "" : user.uid;
   if (!FB.pendingMergeUid) return;
@@ -1430,17 +1484,19 @@ function firestoreAdapter(uid, mods) {
 }
 async function initFirebase() {
   FB.configured = firebaseConfigured();
-  if (!FB.configured) { render(); return; }
+  if (!FB.configured) { FB.authKnown = true; render(); return; }
   try {
     const mods = await loadFirebase();
     mods.onAuthStateChanged(FB.auth, async (user) => {
+      FB.authKnown = true;
       FB.user = user;
+      rememberSession(user);
       FB.error = "";
       FB.adapter = user ? firestoreAdapter(user.uid, mods) : null;
       FB.metaKnown = false;
-      if (user) prepareMergeForUser(user); else { FB.pendingMergeUid = ""; loadSyncCursor(""); }
+      if (user) activateUser(user); else { FB.pendingMergeUid = ""; pendingClaimUid = ""; loadSyncCursor(""); }
       render();
-      if (user) await syncNow();
+      if (user && !pendingClaimUid) await syncNow();
     });
   } catch (e) {
     FB.error = "Error de sincronización";
@@ -1459,7 +1515,11 @@ async function firebaseLogout() {
   await mods.signOut(FB.auth);
   FB.user = null;
   FB.adapter = null;
-  setNotice("Sesión cerrada. Tus datos siguen guardados en este teléfono.");
+  rememberSession(null);
+  sheetHtml = "";
+  undoSnapshot = null;
+  tab = "inicio";
+  setNotice("Sesión cerrada.");
   render();
 }
 const sameRecordContent = (a, b) => {
@@ -1619,6 +1679,7 @@ window.PocimaSync = {
     FB.adapter = adapter;
     FB.configured = true;
     FB.user = user || { email: "prueba@pocima.test", uid: "test-uid" };
+    FB.authKnown = true; rememberSession(FB.user);
     FB.metaKnown = false;
     prepareMergeForUser(FB.user);
     FB.error = "";
@@ -3494,7 +3555,52 @@ function welcomeHtml() {
   </section>`;
 }
 
+function lockHtml() {
+  return `<section class="welcome">
+    <img src="icon-192.png" alt="Pócima">
+    <h2 style="font-size:1.5rem;font-weight:800;margin-top:.75rem">Pócima</h2>
+    <p class="dim" style="margin:.5rem 0 1rem">Tu dinero, sin hechizos raros.</p>
+    <form id="login-form" class="form" style="text-align:left">
+      <label class="field"><span>Correo</span><input class="input" type="email" name="email" autocomplete="email" required aria-label="Correo" placeholder="tu@correo.com"></label>
+      <label class="field"><span>Contraseña</span><input class="input" type="password" name="password" autocomplete="current-password" required minlength="6" aria-label="Contraseña" placeholder="••••••"></label>
+      <div class="auth-actions">
+        <button type="submit" class="btn-gold" data-mode="login">Entrar</button>
+        <button type="submit" class="btn-soft" data-mode="create">Crear cuenta</button>
+      </div>
+      <p class="tiny dim">Tus datos están ocultos hasta iniciar sesión. Importar respaldo: después de entrar, en Cofres.</p>
+    </form>
+  </section>`;
+}
+function claimHtml() {
+  return `<section class="welcome">
+    <img src="icon-192.png" alt="Pócima">
+    <h2 style="font-size:1.5rem;font-weight:800;margin-top:.75rem">Datos en este teléfono</h2>
+    <p class="dim" style="margin:.5rem 0 1rem">Hay datos guardados sin cuenta. No se asignan solos a tu cuenta nueva.</p>
+    <div class="form">
+      <button type="button" class="btn-gold btn-block" data-action="claim-data">Son míos · reclamarlos</button>
+      <button type="button" class="btn-soft btn-block" data-action="claim-blank">No son míos · empezar en blanco</button>
+      <button type="button" class="btn-soft btn-block" data-action="logout">Cerrar sesión</button>
+    </div>
+    <p class="tiny dim" style="margin-top:1rem">Si empiezas en blanco, esos datos quedan guardados aparte, sin mezclarse.</p>
+  </section>`;
+}
 function render() {
+  if (FB.user && pendingClaimUid === FB.user.uid) {
+    sheetHtml = "";
+    $("#app").innerHTML = `<main>${claimHtml()}</main>`;
+    bindDynamic(null);
+    return;
+  }
+  if (isLocked()) {
+    sheetHtml = "";
+    $("#app").innerHTML = `<main>
+      ${notice ? `<div role="status" class="banner ${noticeKind}"><span>${icon(noticeKind === "ok" ? "check" : "alert", 18)} ${esc(notice)}</span>
+        <span class="actions"><button type="button" aria-label="Quitar aviso" data-action="dismiss-notice">${icon("x", 16)}</button></span></div>` : ""}
+      ${lockHtml()}
+    </main>`;
+    bindDynamic(null);
+    return;
+  }
   const data = deriveState(month);
   const isEmpty = data.accounts.length === 0 && data.movements.length === 0;
   const tabs = [
@@ -4644,7 +4750,6 @@ function bindDynamic(data) {
   if (toTop) {
     const show = window.scrollY > 720;
     toTop.classList.toggle("show", show);
-    document.body.classList.toggle("has-to-top", show);
   }
   const loginForm = $("#login-form");
   if (loginForm) {
@@ -4830,6 +4935,20 @@ document.addEventListener("click", async (e) => {
         tab = "cuentas";
         render();
         break;
+      case "claim-data": {
+        if (FB.user?.uid) { setLocalOwner(FB.user.uid); pendingClaimUid = ""; prepareMergeForUser(FB.user); render(); void syncNow(); }
+        break;
+      }
+      case "claim-blank": {
+        if (FB.user?.uid) {
+          stashLocal("sin-cuenta");
+          loadStash(FB.user.uid);
+          setLocalOwner(FB.user.uid);
+          pendingClaimUid = "";
+          saveLocal(); prepareMergeForUser(FB.user); render(); void syncNow();
+        }
+        break;
+      }
       case "logout": await firebaseLogout(); break;
       case "sync-now": await syncNow(); render(); break;
       case "open-hechizo": openHechizo(); break;
@@ -4927,12 +5046,11 @@ window.addEventListener("scroll", () => {
   const b = document.querySelector("#to-top");
   const show = window.scrollY > 720;
   if (b) b.classList.toggle("show", show);
-  document.body.classList.toggle("has-to-top", show);
 }, { passive: true });
 loadLocal();
 void idbLoadQueue();
 const startParams = new URLSearchParams(window.location.search);
-if (startParams.get("accion") === "gasto" || startParams.get("accion") === "ingreso") {
+if (!isLocked() && (startParams.get("accion") === "gasto" || startParams.get("accion") === "ingreso")) {
   render();
   openMovementForm({ type: startParams.get("accion") === "gasto" ? "expense" : "income" });
 } else {
