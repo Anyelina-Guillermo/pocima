@@ -65,7 +65,7 @@ const TYPE_LABEL = {
 /* Devolución general (no solo Qik): el lector la reconoce en cualquier
    banco/tarjeta/cuenta por estas palabras, en PDF, imagen, captura o foto.
    Reverso es OTRO tipo: deshace un movimiento original concreto. */
-const REFUND_RE = /(purchase returns?|refund|devolucion|reembolso|credito (?:del )?comercio|merchant credit|return credit)/;
+const REFUND_RE = /(purchase returns?|payment return\s+prepaid|refund|devolucion|reembolso|credito (?:del )?comercio|merchant credit|return credit)/;
 const isRefundConcept = (concept) => REFUND_RE.test(norm(concept));
 const REVERSAL_RE = /(reverso|reversion|reversal|anulacion|cancelacion (?:de )?(?:cargo|transferencia|pago|compra)|(?:cargo|transferencia|pago|compra) anulad[oa]|anulado|anulada)/;
 const isReversalConcept = (concept) => REVERSAL_RE.test(norm(concept));
@@ -222,7 +222,7 @@ function migrateRefunds() {
       continue;
     }
     if (m.type === "refund") continue;
-    if (!["card_payment", "income"].includes(m.type)) continue;
+    if (!["card_payment", "income", "cashback"].includes(m.type)) continue;
     // Reverso de pago/transferencia como pago NO se migra a ciegas: su
     // efecto es el contrario y necesita el original (lector/manual).
     if (reversalConcept && !/(compra|cargo)/.test(norm(m.concept))) continue;
@@ -246,12 +246,10 @@ function migrateRefunds() {
       const cat0 = tables.categories.find((c) => c.id === m.categoryId && !c._del);
       if (!cat0) m.categoryId = null;
     } else {
-      const cat = tables.categories.find((c) => c.id === m.categoryId && !c._del);
-      if (!cat || cat.kind !== "expense") {
-        const wanted = suggestCategoryName(m.concept, "refund", "credit");
-        const found = wanted ? tables.categories.find((c) => !c._del && norm(c.name) === norm(wanted) && c.kind === "expense") : null;
-        m.categoryId = found?.id ?? null;
-      }
+      const wanted = suggestCategoryName(m.concept, "refund", "credit");
+      const found = wanted ? tables.categories.find((c) => !c._del && norm(c.name) === norm(wanted)) : null;
+      if (found) m.categoryId = found.id;
+      else if (m.type === "refund") m.categoryId = null;
     }
     markChanged("movements", m);
     changed++;
@@ -1071,7 +1069,14 @@ function saveMovement(args) {
     values.commissionCents = suggestedCommission(values.type, values.amountCents, srcAcc, dstAcc);
   }
   if (values.type === "interest" && isBankInterestAccount(srcAcc) && values.interestGrossCents != null) {
-    values.interestGrossCents = Math.max(values.amountCents, values.interestGrossCents);
+    // El neto acreditado manda: si bruto y retención no cuadran con él
+    // (ej. bruto guardado igual al neto), el bruto es neto + DGII.
+    if (values.interestTaxCents > 0 &&
+        values.interestGrossCents - values.amountCents !== values.interestTaxCents) {
+      values.interestGrossCents = values.amountCents + values.interestTaxCents;
+    } else {
+      values.interestGrossCents = Math.max(values.amountCents, values.interestGrossCents);
+    }
     values.interestTaxCents = values.interestGrossCents - values.amountCents;
     values.interestTaxBps = values.interestTaxBps ?? accountTaxBps(srcAcc);
   } else if (values.type === "interest" || values.type === "cashback" || values.type === "cashback_pending") {
@@ -1945,8 +1950,8 @@ window.PocimaSync = {
 function classifyRow(concept, direction, statementKind, modelType) {
   const c = norm(concept);
   if (isReversalConcept(concept)) return "reversal";
-  if (/(payment return|recompensas? qik|cashback|cash back)/.test(c)) return "cashback";
   if (isRefundConcept(concept)) return "refund";
+  if (/(payment return|recompensas? qik|cashback|cash back)/.test(c)) return "cashback";
   if (/(cargo mensual|uso de td|manejo de cuenta|comision|cargo por|mantenimiento|anualidad|impuesto|itbis|dgii|interes.*financiamiento|mora)/.test(c) && direction === "debit") return "fee";
   if (/(pago intereses|intereses cta|interes acreditado|interes pagado|capitalizacion de intereses|credito a cuenta)/.test(c) && direction === "credit") return "interest";
   if (/(capitalizacion de intereses|impuestos? \(10%\)|impuesto sobre intereses)/.test(c) && direction === "debit") return "fee";
@@ -1962,6 +1967,8 @@ function classifyRow(concept, direction, statementKind, modelType) {
   if (direction === "debit" && /(pago.*prestamo|abono.*prestamo|cuota.*prestamo)/.test(c)) return "loan_payment";
   if (direction === "credit" && /(prestamo recibido|desembolso.*prestamo)/.test(c)) return "loan_received";
   if (/^(transf|transferencia)\b/.test(c) || /(pago a cta\.? ?destino|transferencia recibida|pago al instante|lbtr|ach|aporte afi|aporte bdi|aporte|inversion|a mi cuenta|desde mi cuenta)/.test(c)) return "transfer";
+  if (/^(mb|toke)\b/.test(c) || /\bmb (a|desde)\b/.test(c)) return "transfer"; // Popular: MB/TOKE
+  if (direction === "credit" && /^oficina\b/.test(c)) return "income"; // depósito en oficina
   if (direction === "debit" && /^(banco (popular|bhd|banreservas)|retiro)/.test(c)) return "transfer";
   if (/interes/.test(c) && direction === "credit") return "interest";
   if (direction === "credit" && modelType === "expense") return "income";
@@ -1970,6 +1977,7 @@ function classifyRow(concept, direction, statementKind, modelType) {
 }
 function suggestCategoryName(concept, type, direction) {
   const c = norm(concept);
+  if (type === "refund") return "Devoluciones";
   if (type === "fee") return /(cargo mensual|uso de td|manejo de cuenta|anualidad)/.test(c) ? "Cargos extras" : "Comisiones";
   if (type === "interest") return "Intereses";
   if (type === "cashback" || type === "cashback_pending") return "Cashback/recompensas";
@@ -1995,10 +2003,10 @@ function suggestCategoryName(concept, type, direction) {
 function detectBankName(text) {
   const raw = String(text || "");
   // El logo puede ser imagen (Banfondesa): el IBAN DO..ACFE lo identifica.
-  if (/\bDO\d{2}ACFE\d/i.test(raw.replace(/\s+/g, ""))) return "Banfondesa";
+  if (/ACFE\d{6,}/i.test(raw.replace(/[\s-]/g, ""))) return "Banfondesa";
   const aliases = [
     ["AFI Universal", /(afi universal|universal liquidez)/],
-    ["Banfondesa", /banfondesa/],
+    ["Banfondesa", /(banfondesa|fondesa)/],
     ["Banreservas", /(banreservas|banco de reservas)/],
     ["Popular", /(banco popular|popular)/],
     ["Qik", /\bqik\b/],
@@ -2079,12 +2087,40 @@ function loadScript(src) {
     document.head.appendChild(s);
   });
 }
-async function extractPdfText(file, password) {
-  if (!window.pdfjsLib) {
-    await loadScript("https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js");
-    window.pdfjsLib.GlobalWorkerOptions.workerSrc =
-      "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+async function loadScriptAny(sources, ready, label) {
+  let lastError = null;
+  for (const src of sources) {
+    try {
+      await loadScript(src);
+      if (ready()) return src;
+    } catch (e) { lastError = e; }
   }
+  throw new Error(label || lastError?.message || "Sin internet: la lectura espera conexión la primera vez.");
+}
+const PDFJS_SOURCES = [
+  "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js",
+  "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js",
+  "https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.min.js",
+];
+async function loadPdfJs() {
+  if (window.pdfjsLib) return;
+  const src = await loadScriptAny(PDFJS_SOURCES, () => Boolean(window.pdfjsLib),
+    "No cargó el lector PDF. Revisa tu internet y reintenta.");
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc = src.replace("pdf.min.js", "pdf.worker.min.js");
+}
+const TESSERACT_SOURCES = [
+  "https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js",
+  "https://unpkg.com/tesseract.js@5/dist/tesseract.min.js",
+  "https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.0.4/tesseract.min.js",
+];
+async function loadTesseract() {
+  if (window.Tesseract?.recognize) return;
+  const src = await loadScriptAny(TESSERACT_SOURCES, () => Boolean(window.Tesseract?.recognize),
+    "No cargó el lector de imágenes. Revisa tu internet y reintenta; si sigue, sube el PDF.");
+  window.__pocimaTesseractBase = src.slice(0, src.lastIndexOf("/") + 1);
+}
+async function extractPdfText(file, password) {
+  await loadPdfJs();
   const bytes = new Uint8Array(await file.arrayBuffer());
   const head = new TextDecoder("latin1").decode(bytes.slice(0, 1024));
   if (!head.includes("%PDF-")) throw new Error("Eso no es un PDF.");
@@ -2093,7 +2129,7 @@ async function extractPdfText(file, password) {
     pdf = await window.pdfjsLib.getDocument({ data: bytes, ...(password ? { password } : {}) }).promise;
   } catch (e) {
     if (e && e.name === "PasswordException") {
-      throw new Error(e.code === 2 || password ? "Esa clave no abrió el PDF." : "Este PDF tiene clave. Escríbela abajo.");
+      throw new Error(e.code === 2 || password ? "Esa clave no abrió el PDF." : "Este PDF tiene clave. Escríbela y se abre solo.");
     }
     throw new Error("PDF dañado. Descárgalo otra vez.");
   }
@@ -2138,18 +2174,30 @@ async function extractPdfText(file, password) {
   try { await pdf.destroy(); } catch { /* ya cerrado */ }
   return pages.join("\n");
 }
-async function preprocessImageForOcr(file) {
+async function prepareOcrTiles(file, variant = "gray") {
+  let bitmap;
   try {
-    const bitmap = await createImageBitmap(file);
-    const scale = Math.min(2.4, Math.max(1, 2200 / Math.max(bitmap.width, 1)));
+    bitmap = await createImageBitmap(file);
+  } catch {
+    throw new Error("Esa imagen no se pudo abrir en este navegador. Prueba JPG o PNG, o sube el PDF.");
+  }
+  // Capturas altas: nunca escalar solo por ancho (eso crea imágenes
+  // gigantes y el OCR del teléfono se cae). Se lee por mosaicos.
+  let scale = Math.min(1.8, 1800 / Math.max(bitmap.width, 1), 4200 / Math.max(bitmap.height, 1));
+  if (bitmap.width < 900) scale = Math.min(2.4, 1800 / Math.max(bitmap.width, 1));
+  scale = Math.min(scale, Math.sqrt(7000000 / Math.max(bitmap.width * bitmap.height, 1)));
+  const width = Math.max(1, Math.round(bitmap.width * scale));
+  const height = Math.max(1, Math.round(bitmap.height * scale));
+  const tileHeight = 1500, overlap = 180;
+  const tiles = [];
+  for (let top = 0; top < height; top += tileHeight - overlap) {
+    const h = Math.min(tileHeight, height - top);
     const canvas = document.createElement("canvas");
-    canvas.width = Math.round(bitmap.width * scale);
-    canvas.height = Math.round(bitmap.height * scale);
+    canvas.width = width; canvas.height = h;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    bitmap.close?.();
-    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, width, h);
+    ctx.drawImage(bitmap, 0, top / scale, bitmap.width, h / scale, 0, 0, width, h);
+    const img = ctx.getImageData(0, 0, width, h);
     const d = img.data;
     let lumSum = 0, lumCount = 0;
     for (let i = 0; i < d.length; i += 64) {
@@ -2160,61 +2208,166 @@ async function preprocessImageForOcr(file) {
     for (let i = 0; i < d.length; i += 4) {
       let gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
       if (invert) gray = 255 - gray;
-      const v = Math.max(0, Math.min(255, (gray - 128) * 1.35 + 128));
+      let v = Math.max(0, Math.min(255, (gray - 128) * 1.35 + 128));
+      if (variant === "threshold") v = v > 175 ? 255 : v < 95 ? 0 : v;
       d[i] = d[i + 1] = d[i + 2] = v;
     }
     ctx.putImageData(img, 0, 0);
-    return await new Promise((resolve) => canvas.toBlob((b) => resolve(b || file), "image/png"));
-  } catch { return file; }
+    tiles.push(await new Promise((resolve) => canvas.toBlob((b) => resolve(b), "image/png")));
+    if (top + h >= height) break;
+  }
+  bitmap.close?.();
+  const ok = tiles.filter(Boolean);
+  if (!ok.length) throw new Error("Esa imagen no se pudo preparar. Prueba otra captura o sube el PDF.");
+  return ok;
 }
-async function ocrOnce(image, onProgress, label) {
-  const result = await window.Tesseract.recognize(image, "spa+eng", {
-    tessedit_pageseg_mode: "6",
-    preserve_interword_spaces: "1",
-    logger: (m) => {
-      if (onProgress && m.status === "recognizing text") {
-        onProgress(`${label} ${Math.round((m.progress || 0) * 100)}%`);
+function ocrStructuredText(data) {
+  const words = (data?.words || [])
+    .filter((w) => w?.text?.trim() && w.bbox && (w.confidence == null || w.confidence > 15))
+    .map((w) => ({ str: w.text.trim(), x: w.bbox.x0, y: (w.bbox.y0 + w.bbox.y1) / 2,
+      h: Math.max(1, w.bbox.y1 - w.bbox.y0), w: Math.max(1, w.bbox.x1 - w.bbox.x0) }))
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+  if (words.length < 8) return data?.text || "";
+  const lines = [];
+  for (const word of words) {
+    const line = lines[lines.length - 1];
+    if (line && Math.abs(word.y - line.y) <= Math.max(9, Math.max(word.h, line.h) * 0.65)) {
+      line.parts.push(word);
+      line.y = line.parts.reduce((sum, p) => sum + p.y, 0) / line.parts.length;
+      line.h = Math.max(line.h, word.h);
+    } else lines.push({ y: word.y, h: word.h, parts: [word] });
+  }
+  // Igual que el PDF: Débito/Crédito/Saldo por posición real [D]/[C]/[S].
+  let cols = null;
+  return lines.map((line) => {
+    const parts = line.parts.sort((a, b) => a.x - b.x);
+    const ws = parts.map((part) => norm(part.str));
+    const di = ws.findIndex((w) => w === "debito" || w === "retiros");
+    const ci = ws.findIndex((w) => w === "credito" || w === "depositos");
+    const si = ws.findIndex((w) => w === "saldo" || w === "balance");
+    if (di >= 0 && ci > di && si > ci) {
+      const center = (part) => part.x + part.w / 2;
+      cols = { dc: (center(parts[di]) + center(parts[ci])) / 2,
+        cs: (center(parts[ci]) + center(parts[si])) / 2 };
+    }
+    return parts.map((part) => {
+      if (cols && /^-?[\d]{1,3}(?:[.,]\d{3})*[.,]\d{2}$|^-?\d+[.,]\d{2}$/.test(part.str)) {
+        const c = part.x + part.w / 2;
+        return `${c < cols.dc ? "[D]" : c < cols.cs ? "[C]" : "[S]"}${part.str}`;
       }
-    },
-  });
-  return result.data.text || "";
+      return part.str;
+    }).join(" ");
+  }).join("\n");
+}
+async function ocrOnce(image, onProgress, label, psm = "4", lang = "spa+eng") {
+  const base = window.__pocimaTesseractBase || "https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/";
+  const configs = [
+    { corePath: "https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.0/",
+      langPath: "https://tessdata.projectnaptha.com/4.0.0" },
+    { corePath: "https://unpkg.com/tesseract.js-core@5.1.0/",
+      langPath: "https://cdn.jsdelivr.net/gh/naptha/tessdata@gh-pages/4.0.0" },
+  ];
+  let lastError = null;
+  for (const cfg of configs) {
+    let engineError = null;
+    try {
+      const result = await window.Tesseract.recognize(image, lang, {
+        tessedit_pageseg_mode: String(psm),
+        preserve_interword_spaces: "1",
+        workerPath: `${base}worker.min.js`,
+        ...cfg,
+        cacheMethod: "none",
+        errorHandler: (e) => { engineError = e; },
+        logger: (m) => {
+          if (onProgress && m.status === "recognizing text") {
+            onProgress(`${label} ${Math.round((m.progress || 0) * 100)}%`);
+          }
+        },
+      });
+      const text = ocrStructuredText(result?.data);
+      if (!text.trim() && engineError) throw engineError;
+      return text;
+    } catch (e) { lastError = e; }
+  }
+  throw lastError || new Error("No cargó el lector de imágenes.");
+}
+function joinOcrTiles(texts) {
+  const out = [];
+  for (const text of texts) {
+    const lines = String(text || "").split(/\n+/).map((l) => l.trim()).filter(Boolean);
+    const tail = new Set(out.slice(-14).map((l) => norm(l)));
+    let skipped = 0;
+    for (const line of lines) {
+      // Solo se quita el solape entre mosaicos, no movimientos repetidos.
+      if (skipped < 14 && tail.has(norm(line))) { skipped++; continue; }
+      out.push(line);
+    }
+  }
+  return out.join("\n");
 }
 async function extractImageText(file, onProgress) {
-  if (!window.Tesseract) {
-    await loadScript("https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js");
-  }
-  const prepared = await preprocessImageForOcr(file);
-  let text = await ocrOnce(prepared, onProgress, "Leyendo tu imagen…");
+  await loadTesseract();
   const scoreText = (t) => {
+    if (!t?.trim()) return -1;
     const afi = parseAfiStatement(t);
-    if (afi?.complete) return 100 + afi.score;
+    if (afi?.complete) return 1000 + afi.score;
+    let rows = 0;
+    try { rows = buildImportPreview(parseStatementText(t, "image"), "image").rows.length; } catch { rows = 0; }
     const f = norm(t);
-    return (t.match(/\d{1,2}[\/.\-]\d{1,2}/g) || []).length * 3 +
+    return rows * 25 +
+      (t.match(/\d{1,2}[\/.\-]\d{1,2}/g) || []).length * 3 +
       (t.match(/[\d]{1,3}(?:[.,]\d{3})*[.,]\d{2}/g) || []).length * 2 +
-      (detectBankName(t) ? 5 : 0) +
-      (/(total|monto|comision|referencia|balance|saldo|transferencia|pago)/.test(f) ? 5 : 0) +
+      (detectBankName(t) ? 8 : 0) +
+      (/(estado de cuenta|debito|credito|saldo|balance|total|monto|comision|referencia|transferencia|pago)/.test(f) ? 8 : 0) +
       Math.min(10, t.replace(/\s+/g, "").length / 200);
   };
-  if (parseAfiStatement(text)?.complete) return text;
-  try {
-    const second = await ocrOnce(file, onProgress, "Releyendo…");
-    if (scoreText(second) > scoreText(text)) text = second;
-  } catch { /* queda la primera lectura */ }
-  return text;
+  const passes = [
+    async () => {
+      const tiles = await prepareOcrTiles(file, "gray");
+      const texts = [];
+      for (let i = 0; i < tiles.length; i++) {
+        texts.push(await ocrOnce(tiles[i], onProgress,
+          tiles.length > 1 ? `Leyendo tu imagen ${i + 1}/${tiles.length}…` : "Leyendo tu imagen…", "4"));
+      }
+      return joinOcrTiles(texts);
+    },
+    async () => ocrOnce(file, onProgress, "Releyendo…", "6"),
+    async () => {
+      const tiles = await prepareOcrTiles(file, "threshold");
+      const texts = [];
+      for (let i = 0; i < tiles.length; i++) {
+        texts.push(await ocrOnce(tiles[i], onProgress, "Releyendo…", "6", "eng"));
+      }
+      return joinOcrTiles(texts);
+    },
+  ];
+  let best = "", bestScore = -1, lastError = null;
+  for (const pass of passes) {
+    try {
+      const text = await pass();
+      const score = scoreText(text);
+      if (score > bestScore) { best = text; bestScore = score; }
+      if (parseAfiStatement(best)?.complete || bestScore >= 90) break;
+    } catch (e) { lastError = e; }
+  }
+  if (!best.trim()) {
+    if (lastError && /abrir|preparar|JPG|PNG/i.test(lastError.message || "")) throw lastError;
+    throw new Error("No se vio texto en esa imagen. Sube una captura nítida y completa, o el PDF del estado.");
+  }
+  return best;
 }
 
 async function ocrScannedPdf(file, password, onProgress) {
   if (!window.pdfjsLib) await extractPdfText(file, password).catch(() => "");
-  if (!window.Tesseract) {
-    await loadScript("https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js");
-  }
+  await loadTesseract();
   const bytes = new Uint8Array(await file.arrayBuffer());
   const pdf = await window.pdfjsLib.getDocument({ data: bytes, ...(password ? { password } : {}) }).promise;
   const out = [];
   const total = Math.min(pdf.numPages, 20);
   for (let p = 1; p <= total; p++) {
     const page = await pdf.getPage(p);
-    const viewport = page.getViewport({ scale: 2 });
+    const baseViewport = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale: Math.min(2, 1800 / Math.max(baseViewport.width, 1), 2600 / Math.max(baseViewport.height, 1)) });
     const canvas = document.createElement("canvas");
     canvas.width = Math.round(viewport.width);
     canvas.height = Math.round(viewport.height);
@@ -2357,9 +2510,9 @@ function parseAfiStatement(text) {
   };
 }
 function coherentRow(row) {
-  if (/(payment return|recompensas? qik|cashback|cash back)/.test(norm(row.concept))) row.type = "cashback";
-  else if (isReversalConcept(row.concept) && row.type !== "cashback") row.type = "reversal";
-  else if (isRefundConcept(row.concept) && row.type !== "cashback") row.type = "refund";
+  if (isRefundConcept(row.concept)) row.type = "refund";
+  else if (/(payment return|recompensas? qik|cashback|cash back)/.test(norm(row.concept))) row.type = "cashback";
+  else if (isReversalConcept(row.concept)) row.type = "reversal";
   if (row.type === "cashback") row.direction = "credit";
   if (row.type === "refund") row.direction = "credit";
   if (row.type === "reversal") {
@@ -2393,7 +2546,9 @@ function parseStatementText(text, sourceKind) {
   const last4Match = raw.match(/(?:\*{2,}|x{2,}|···|\.\.\.)\s*(\d{4})\b/) || raw.match(/(?:cuenta|tarjeta)[^\d]{0,20}(\d{4})\b/i);
   const accountDigits = (labeledAccount?.[1] || ibanAccount?.[1] || "").replace(/\D/g, "");
   const accountLast4 = accountDigits ? accountDigits.slice(-4) : (last4Match ? last4Match[1] : "");
-  const isCard = /(tarjeta de credito|credito disponible|limite de credito|limite aprobado|balance al corte|monto minimo a pagar|numero de tarjeta)/.test(flat);
+  const isAccountStatement = /(cuenta digital|cuenta corriente|cuenta de ahorros|depositos y otros creditos|cheques y otro)/.test(flat);
+  const isCard = !isAccountStatement &&
+    /(tarjeta de credito|credito disponible|limite de credito|limite aprobado|monto minimo a pagar|numero de tarjeta)/.test(flat);
   const isFund = /afi|fondo/.test(flat);
   const afi = parseAfiStatement(raw);
   if (afi) {
@@ -2412,7 +2567,7 @@ function parseStatementText(text, sourceKind) {
     const m = raw.match(re);
     return m ? parseAmountToken(m[1]) : null;
   };
-  let closingCents = findMoney(/(?:saldo final(?: del periodo)?|balance actual|balance final|saldo actual|saldo total|total a pagar|deuda actual)[^\d-]{0,35}(?:\[[DCS]\])?\s*(-?[\d.,]+)/i);
+  let closingCents = findMoney(/(?:saldo final(?: del periodo)?|balance actual|balance final|balance al corte|saldo actual|saldo total|total a pagar|deuda actual)[^\d-]{0,35}(?:\[[DCS]\])?\s*(-?[\d.,]+)/i);
   let openingCents = findMoney(/(?:saldo inicial(?: del periodo)?|balance anterior|balance inicial|saldo anterior)[^\d-]{0,35}(?:\[[DCS]\])?\s*(-?[\d.,]+)/i);
   const availableCents = findMoney(/(?:credito disponible|disponible)[^\d-]{0,25}(-?[\d.,]+)/i);
   let minimumPaymentCents = findMoney(/(?:pago m[ií]nimo|monto m[ií]nimo a pagar)[^\d-]{0,25}(-?[\d.,]+)/i);
@@ -2459,12 +2614,23 @@ function parseStatementText(text, sourceKind) {
     periodStart = `${perMonths[2]}-${String(sm).padStart(2, "0")}-01`;
     periodEnd = `${perMonths[4]}-${String(em).padStart(2, "0")}-${String(new Date(Date.UTC(+perMonths[4], em, 0)).getUTCDate()).padStart(2, "0")}`;
   }
+  const statementDate = parseSpanishDate((raw.match(/\d{1,2}\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\s+de\s+\d{4}/i) || [])[0]?.replace(/\s+de\s+/g, " "));
+  const compactDate = (label) => {
+    const m = raw.match(new RegExp(`(\\d{1,2})(ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)\\s+${label}`, "i"));
+    if (!m || !statementDate) return "";
+    let y = Number(statementDate.slice(0, 4));
+    const d = `${y}-${String(MONTHS_ES[m[2].toLowerCase()]).padStart(2, "0")}-${String(m[1]).padStart(2, "0")}`;
+    if (d > statementDate) y -= 1;
+    return `${y}-${String(MONTHS_ES[m[2].toLowerCase()]).padStart(2, "0")}-${String(m[1]).padStart(2, "0")}`;
+  };
+  if (!periodStart) periodStart = compactDate("BALANCE ANTERIOR");
+  if (!periodEnd) periodEnd = compactDate("BALANCE AL CORTE") || statementDate;
   const bdiUntil = raw.match(/fecha hasta\s+(\d{4})\/(\d{2})\/(\d{2})/i);
   if (bdiUntil) { periodEnd = `${bdiUntil[1]}-${bdiUntil[2]}-${bdiUntil[3]}`; periodStart = `${bdiUntil[1]}-${bdiUntil[2]}-01`; }
-  const yearGuess = Number((periodStart || periodEnd).slice(0, 4)) ||
+  const yearGuess = Number((periodEnd || periodStart).slice(0, 4)) ||
     Number((raw.match(/\b(20\d{2})\b/) || [])[1] || todayDO().slice(0, 4));
   const rows = [];
-  const dateRe = /(\d{4})[\/\-.](\d{2})[\/\-.](\d{2})|(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?|(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\.?(?:\s+(?:de\s+)?(\d{4}))?/i;
+  const dateRe = /(\d{4})[\/\-.](\d{2})[\/\-.](\d{2})|(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?|(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\.?(?:\s+(?:de\s+)?(\d{4}))?|(\d{1,2})(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)\b/i;
   let prevBalanceCents = openingCents;
   for (const lineRaw of raw.split(/\n+/)) {
     const line = lineRaw.replace(/\s+/g, " ").trim();
@@ -2510,6 +2676,13 @@ function parseStatementText(text, sourceKind) {
       date = `${yy}-${String(dm[5]).padStart(2, "0")}-${String(dm[4]).padStart(2, "0")}`;
     } else if (dm[7]) {
       date = `${dm[9] || yearGuess}-${String(MONTHS_ES[dm[8].toLowerCase()]).padStart(2, "0")}-${String(dm[7]).padStart(2, "0")}`;
+    } else if (dm[10]) {
+      let y = yearGuess;
+      date = `${y}-${String(MONTHS_ES[dm[11].toLowerCase()]).padStart(2, "0")}-${String(dm[10]).padStart(2, "0")}`;
+      if (periodEnd && date > periodEnd) {
+        y -= 1;
+        date = `${y}-${String(MONTHS_ES[dm[11].toLowerCase()]).padStart(2, "0")}-${String(dm[10]).padStart(2, "0")}`;
+      }
     }
     if (!isValidDate(date)) continue;
     if (periodStart && periodEnd && (date < periodStart || date > periodEnd)) continue;
@@ -2546,6 +2719,8 @@ function parseStatementText(text, sourceKind) {
     if (!reference && tailRef && /(trf|ach|pago de tarjeta)/i.test(concept)) { concept = tailRef[1]; reference = tailRef[2]; }
     concept = concept.replace(/\s+(www\.[^\s]+|av\. john f\. kennedy.*|monto de cuotas vencidas:.*|tasa anual efectiva.*|emitido por.*|fecha descripcion.*|debitos creditos tasa.*|codigo cash\..*|bancos\. impuestos.*)$/i, "").trim();
     concept = concept.replace(/^\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}\s+/, "")
+      .replace(/^\d{1,2}(?:ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)\s+/i, "")
+      .replace(/\s+RD\$\s*\.00\b/i, "")
       .replace(/\s*-?\s*(RD\$|US\$|\$)\s*$/i, "")
       .replace(/^(RD\$|US\$|\$)\s*/i, "")
       .replace(/^ND\s+/i, "").replace(/^N\/D\s+/i, "")
@@ -2735,7 +2910,10 @@ function parseStatementText(text, sourceKind) {
       (r.type === "interest" && /(ganancia|rendimiento)/i.test(r.concept) &&
         (gainCents === r.amountCents || /acumulad/i.test(r.concept)));
   }
-  for (const r of rows) r.concept = r.concept.replace(/\s+(www\.[^\s]+|av\. john f\. kennedy.*|monto de cuotas vencidas:.*|tasa anual efectiva.*|emitido por.*)$/i, "").trim();
+  for (const r of rows) r.concept = r.concept
+    .replace(/\s+(www\.[^\s]+|av\. john f\. kennedy.*|monto de cuotas vencidas:.*|tasa anual efectiva.*|emitido por.*)$/i, "")
+    .replace(/(\s+(?:RD\$|US\$)\s*-?[\d.,]+){2,}\s*$/i, "")
+    .replace(/\s+-\s*$/, "").trim();
   rows.forEach(coherentRow);
   if (openingCents == null && closingCents != null && rows.length > 1 && statementKind === "account") {
     const signed = rows.reduce((sum, r) => sum + (r.direction === "credit" ? r.amountCents : -(r.amountCents + r.commissionCents)), 0);
@@ -2924,7 +3102,7 @@ function buildImportPreview(extracted, sourceKind) {
     const wantedCat = r.categoryName || suggestCategoryName(r.concept, r.type, r.direction);
     let cat = wantedCat ? data.categories.find((c) => norm(c.name) === norm(wantedCat) &&
       (["income", "interest", "cashback"].includes(r.type) ? c.kind === "income"
-        : ["expense", "fee", "refund"].includes(r.type) ? c.kind === "expense" : true)) : null;
+        : ["expense", "fee"].includes(r.type) ? c.kind === "expense" : true)) : null;
     if (!cat && !["transfer", "card_payment", "reversal"].includes(r.type)) {
       // Sin heredar categoría por palabras genéricas (refund, pago, compra…):
       // una devolución desconocida queda Sin categoría / Revisar.
@@ -2973,7 +3151,7 @@ function buildImportPreview(extracted, sourceKind) {
             ? `Ya tienes ${fmt(match.amountCents)} · suma la diferencia`
             : match.type === "cashback_pending"
               ? "Cashback pendiente ya estimado · se acredita, no se duplica"
-              : `Ya lo tienes: ${match.concept || "movimiento"} · ${match.date}`)
+              : "Ya registrado")
         : "",
       toAccountId: r.suggestedToAccountId ?? dest?.id ?? null,
       include: r.currency === extracted.currency,
@@ -2993,6 +3171,22 @@ function buildImportPreview(extracted, sourceKind) {
     }
     return out;
   });
+  // Interés bruto + impuesto DGII en filas separadas = un solo interés
+  // neto (bruto − DGII), como manda la regla; el saldo no cambia.
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const fee = rows[i];
+    if (fee.type !== "fee" || !/(impuesto|dgii)/.test(norm(fee.concept))) continue;
+    const j = [i - 1, i + 1].find((k) => rows[k]?.type === "interest" &&
+      rows[k].date === fee.date && rows[k].currency === fee.currency &&
+      rows[k].amountCents > fee.amountCents && rows[k].grossCents == null);
+    if (j == null) continue;
+    const interest = rows[j];
+    interest.grossCents = interest.amountCents;
+    interest.withholdingCents = fee.amountCents;
+    interest.amountCents -= fee.amountCents;
+    if (fee.balanceAfterCents != null) interest.balanceAfterCents = fee.balanceAfterCents;
+    rows.splice(i, 1);
+  }
   // BDI: segunda fila TRF ACH mismo ref = comisión 0.20% del pago tarjeta.
   for (let i = rows.length - 1; i > 0; i--) {
     const r = rows[i], prev = rows[i - 1];
@@ -3020,6 +3214,12 @@ function buildImportPreview(extracted, sourceKind) {
       r.matchLabel = "Original en este estado";
       r.reviewReasons = (r.reviewReasons || []).filter((x) => x !== "original");
       if (!r.reviewReasons.length) r.reviewed = true;
+    }
+  }
+  for (const r of rows) {
+    if (r.type === "interest" && r.grossCents != null && r.withholdingCents > 0 &&
+        r.grossCents - r.amountCents !== r.withholdingCents) {
+      r.grossCents = r.amountCents + r.withholdingCents;
     }
   }
   const warnings = [];
@@ -3124,7 +3324,7 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
       const cat = cats.find((c) => c.id === r.categoryId);
       if (!cat) r.categoryId = null;
       else if (["income", "interest", "cashback"].includes(r.type) && cat.kind !== "income") throw new Error("Categoría no coincide con el tipo.");
-      else if (["expense", "fee", "refund"].includes(r.type) && cat.kind !== "expense") throw new Error("Categoría no coincide con el tipo.");
+      else if (["expense", "fee"].includes(r.type) && cat.kind !== "expense") throw new Error("Categoría no coincide con el tipo.");
     }
     if (r.type === "reversal") {
       // Si el original viene después en el mismo lote (estado en orden
@@ -3156,8 +3356,17 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
             norm(m.concept) === norm(r.concept))));
       if (dup) {
         claimed.add(dup.id);
+        const beforeDup = dup.affectsBalance ? movementEffect(acc, dup) : 0;
+        dup.date = r.date;
+        dup.amountCents = r.amountCents;
+        dup.commissionReversedCents = r.commissionReversedCents || 0;
+        dup.concept = r.concept;
+        if (r.categoryTouched || r.categoryId != null) dup.categoryId = r.categoryId ?? null;
+        if (linkedId != null) { dup.linkedMovementId = Number(linkedId); dup.originalMovementId = Number(linkedId); }
         dup.confirmedBank = 1;
+        if (r.reference) dup.bankRef = r.reference;
         markChanged("movements", dup);
+        if (dup.affectsBalance) balanceDelta += movementEffect(acc, dup) - beforeDup;
         confirmed++;
         continue;
       }
@@ -3302,14 +3511,51 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
           }
         }
       } else {
-        const addCommission = !asHistory && match.affectsBalance &&
-          r.commissionSource === "documento" && r.commissionCents !== match.commissionCents && match.amountCents === r.amountCents;
-        const before = movementEffect(acc, match);
+        const before = match.affectsBalance ? movementEffect(acc, match) : 0;
+        const beforeDest = match.toAccountId && match.toAccountId !== acc.id
+          ? visible("accounts").find((a) => a.id === match.toAccountId) : null;
+        const beforeDestEffect = beforeDest && match.affectsBalance
+          ? movementEffect(beforeDest, match) : 0;
+        let type = r.type;
+        const destAcc = visible("accounts").find((a) => a.id === r.toAccountId);
+        if (acc.kind !== "credit" && type === "card_payment" && destAcc?.kind !== "credit") {
+          type = r.direction === "credit" ? "income" : "expense";
+        }
+        const enters = r.direction === "credit" && ["card_payment", "transfer"].includes(type);
+        match.date = r.date;
+        match.type = type;
+        match.amountCents = r.amountCents;
+        match.commissionCents = commissionApplies(type) ? (r.commissionCents || 0) : 0;
+        match.accountId = enters ? null : acc.id;
+        match.toAccountId = enters ? acc.id
+          : (["transfer", "card_payment"].includes(type) ? (r.toAccountId ?? null) : null);
+        match.thirdParty = type === "transfer" && !enters && !r.toAccountId ? 1 : 0;
+        match.categoryId = ["card_payment", "transfer"].includes(type) ? null : (r.categoryId ?? null);
+        match.concept = r.concept;
+        match.currency = r.currency ?? currency;
+        if (type === "interest") {
+          match.interestGrossCents = isBankInterestAccount(acc) && r.grossCents != null
+            ? (r.withholdingCents > 0 && r.grossCents - r.amountCents !== r.withholdingCents
+              ? r.amountCents + r.withholdingCents : r.grossCents)
+            : r.amountCents;
+          match.interestTaxCents = isBankInterestAccount(acc) ? (r.withholdingCents || 0) : 0;
+          match.interestTaxBps = isBankInterestAccount(acc) ? accountTaxBps(acc) : 0;
+        }
         match.confirmedBank = 1;
         if (r.reference && !/^(client:|rec:|cashback-for:)/.test(match.bankRef || "")) match.bankRef = r.reference;
-        if (addCommission) match.commissionCents = r.commissionCents;
         markChanged("movements", match);
-        if (addCommission) balanceDelta += movementEffect(acc, match) - before;
+        if (match.affectsBalance) {
+          balanceDelta += movementEffect(acc, match) - before;
+          const afterDest = match.toAccountId && match.toAccountId !== acc.id
+            ? visible("accounts").find((a) => a.id === match.toAccountId) : null;
+          if (beforeDest && beforeDest.id !== afterDest?.id) {
+            adjustFundUnits(beforeDest.id, -beforeDestEffect, "transfer");
+          }
+          if (afterDest) {
+            const base = beforeDest?.id === afterDest.id ? beforeDestEffect : 0;
+            adjustFundUnits(afterDest.id, movementEffect(afterDest, match) - base, "transfer");
+          }
+        }
       }
       confirmed++;
       continue;
@@ -3341,7 +3587,9 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
       toAccountId: enters ? acc.id : (["transfer", "card_payment"].includes(type) ? (r.toAccountId ?? null) : null),
       thirdParty: type === "transfer" && !enters && !r.toAccountId ? 1 : 0,
       interestGrossCents: type === "interest" && isBankInterestAccount(acc) && r.grossCents != null
-        ? r.grossCents : (type === "interest" ? r.amountCents : 0),
+        ? (r.withholdingCents > 0 && r.grossCents - r.amountCents !== r.withholdingCents
+          ? r.amountCents + r.withholdingCents : r.grossCents)
+        : (type === "interest" ? r.amountCents : 0),
       interestTaxCents: type === "interest" && isBankInterestAccount(acc) ? (r.withholdingCents || 0) : 0,
       interestTaxBps: type === "interest" && isBankInterestAccount(acc) ? accountTaxBps(acc) : 0,
       categoryId: ["card_payment", "transfer"].includes(type) ? null : r.categoryId,
@@ -4079,11 +4327,19 @@ function openMovementForm(preset = {}) {
     ? toCents(draft.commission)
     : (type === "reversal" ? (p.commissionReversedCents || 0) : (p.commissionCents || 0));
   const linkedInit = draft?.linkedMovementId ?? p.linkedMovementId ?? p.originalMovementId ?? "";
-  const noteGross = /Bruto\s*([\d.,]+)[^=]*DGII\s*([\d.,]+)/i.exec(p.note || "");
-  const grossInitRaw = draft?.interestGross ?? (p.interestGrossCents
-    ? toInput(p.interestGrossCents) : (noteGross ? toInput(toCents(noteGross[1])) : ""));
-  const taxInitRaw = draft?.interestTax ?? (p.interestTaxCents
-    ? toInput(p.interestTaxCents) : (noteGross ? toInput(toCents(noteGross[2])) : ""));
+  const noteGross = /Bruto\s*([\d.,]+)\s*[-\u2212\u2013]\s*DGII\s*([\d.,]+)\s*=\s*neto\s*([\d.,]+)/i.exec(p.note || "")
+    || /Bruto\s*([\d.,]+)[^=]*DGII\s*([\d.,]+)/i.exec(p.note || "");
+  const noteCoherent = Boolean(noteGross && amountInit > 0 &&
+    toCents(noteGross[1]) - toCents(noteGross[2]) === amountInit &&
+    (!noteGross[3] || toCents(noteGross[3]) === amountInit));
+  const grossInitRaw = draft?.interestGross ?? (noteCoherent
+    ? toInput(toCents(noteGross[1]))
+    : (p.interestGrossCents ? toInput(p.interestGrossCents)
+      : (noteGross ? toInput(toCents(noteGross[1])) : "")));
+  const taxInitRaw = draft?.interestTax ?? (noteCoherent
+    ? toInput(toCents(noteGross[2]))
+    : (p.interestTaxCents ? toInput(p.interestTaxCents)
+      : (noteGross ? toInput(toCents(noteGross[2])) : "")));
   const grossInit = toCents(grossInitRaw) ? grossInitRaw : "";
   const taxInit = toCents(taxInitRaw) ? taxInitRaw : "";
   const taxPctInit = draft?.interestTaxPct ??
@@ -4207,9 +4463,13 @@ function openMovementForm(preset = {}) {
         pctEl.value = numValue(Number(((gross - net) / gross * 100).toFixed(2)));
       } else fromNet();
     } else if (changed === "accountId" || changed === "type") {
-      if (gross > 0) fromGross(); else fromNet();
+      if (gross > 0 && gross - tax === net) { /* ya cuadra: no tocar el neto */ }
+      else if (net > 0 && tax > 0) grossEl.value = moneyValue(net + tax);
+      else if (gross > 0) fromGross(); else fromNet();
     } else if (gross > 0 && gross - tax !== net) {
-      fromGross();
+      // Al abrir, el neto acreditado manda; el bruto se deriva de neto + DGII.
+      if (net > 0 && tax > 0) grossEl.value = moneyValue(net + tax);
+      else fromGross();
     } else if (!gross && net > 0 && tax > 0) {
       grossEl.value = moneyValue(net + tax);
     }
@@ -4811,7 +5071,7 @@ function openGoalForm(goal) {
 /* ---------- Hechizo lector: vista previa editable ---------- */
 let hechizo = null; // {preview, rows, accountId, asHistory, sourceKind, file, error, busy}
 function openHechizo() {
-  hechizo = { preview: null, rows: [], accountId: "", asHistory: false, sourceKind: "pdf", file: null, error: "", busy: "", showPassword: false };
+  hechizo = { preview: null, rows: [], accountId: "", asHistory: false, sourceKind: "pdf", file: null, error: "", busy: "", showPassword: false, pdfPassword: "", pdfPasswordTimer: 0, pdfReading: false, pdfPasswordPending: false };
   renderHechizo();
 }
 function renderHechizo() {
@@ -4832,7 +5092,7 @@ function renderHechizo() {
       </div>
       ${h.file && h.file.type === "application/pdf" && !h.busy ? `<button type="button" class="btn-soft" data-action="hz-read-pdf">Leer este PDF</button>` : ""}
       ${h.showPassword
-        ? field("Clave del PDF (no se guarda)", `<input class="input" type="password" id="hz-password" aria-label="Clave del PDF" autocomplete="off" placeholder="••••••">`)
+        ? field("Clave del PDF (no se guarda)", `<input class="input" type="password" id="hz-password" aria-label="Clave del PDF" autocomplete="off" placeholder="••••••" value="${esc(h.pdfPassword || "")}">`)
         : `<button type="button" class="bold" style="border:0;background:transparent;color:var(--petrol);text-decoration:underline;justify-self:start" data-action="hz-show-password">¿Tu PDF tiene clave?</button>`}
       ${h.error ? `<p role="alert" class="error-box">${esc(h.error)}</p>
         <button type="button" class="btn-soft" data-action="hz-manual">Llenar a mano</button>
@@ -4896,8 +5156,7 @@ function renderHechizo() {
       ${p.warning ? `<p role="alert" class="warn-box">${esc(p.warning)}</p>` : ""}
       ${currencyMismatch ? `<p role="alert" class="error-box">Filas en otra moneda que ${esc(selectedAccount?.name || "")}.</p>` : ""}
       ${!balanceOk && !p.warning.includes("No cuadra") ? `<p role="alert" class="warn-box">No cuadra: ${fmt((p.openingCents ?? 0) + signedSum, p.currency)} ≠ ${fmt(p.closingCents ?? 0, p.currency)}.</p>` : ""}
-      ${h.rows.length > 0 && h.rows.every((r) => r.matchMovementId) && !h.asHistory && p.closingCents != null && selectedAccount &&
-        Math.abs(selectedAccount.balanceCents - p.closingCents) <= 1 ? `<p class="ok-box">Ya actualizado ✓</p>` : ""}
+      ${h.rows.some((r) => r.matchMovementId) ? `<p class="ok-box">${h.rows.filter((r) => r.matchMovementId).length} ya registrado${h.rows.filter((r) => r.matchMovementId).length === 1 ? "" : "s"} · si cambias algo, sustituye el mismo movimiento</p>` : ""}
       <div class="import-rows">
         ${h.rows.map((r, i) => `<div class="import-row ${r.matchMovementId ? "matched" : ""}">
           <div class="top">
@@ -4963,6 +5222,9 @@ function renderHechizo() {
 }
 function applyHechizoPreview(preview, sourceKind) {
   const data = deriveState(month);
+  clearTimeout(hechizo.pdfPasswordTimer);
+  hechizo.pdfPassword = "";
+  hechizo.pdfPasswordPending = false;
   hechizo.sourceKind = sourceKind;
   hechizo.preview = preview;
   hechizo.rows = preview.rows;
@@ -4976,12 +5238,17 @@ function applyHechizoPreview(preview, sourceKind) {
 async function hechizoReadPdf() {
   const h = hechizo;
   if (!h?.file) return;
+  if (h.pdfReading) { h.pdfPasswordPending = true; return; }
+  // La clave se captura antes de re-renderizar; solo vive en memoria.
+  const password = ($("#hz-password")?.value ?? h.pdfPassword ?? "").trim();
+  h.pdfPassword = password;
+  h.pdfReading = true;
+  h.pdfPasswordPending = false;
   h.sourceKind = "pdf";
   h.busy = "Leyendo tu estado…";
   h.error = "";
   renderHechizo();
   try {
-    const password = $("#hz-password")?.value?.trim() || "";
     let text = await extractPdfText(h.file, password || undefined);
     if (text.replace(/\s+/g, "").length < 80) {
       h.busy = "PDF escaneado: leyendo por OCR…";
@@ -4991,16 +5258,33 @@ async function hechizoReadPdf() {
     if (text.replace(/\s+/g, "").length < 20) {
       throw new Error("No pude leer ese PDF. Prueba con una foto o captura.");
     }
+    h.pdfReading = false;
     applyHechizoPreview(buildImportPreview(parseStatementText(text, "pdf"), "pdf"), "pdf");
   } catch (e) {
+    h.pdfReading = false;
     h.busy = "";
+    // Si escribió otra clave mientras se intentaba, se prueba esa sin
+    // mostrar el error de la anterior.
+    if (h.pdfPasswordPending && h.pdfPassword && h.pdfPassword !== password) {
+      h.pdfPasswordPending = false;
+      void hechizoReadPdf();
+      return;
+    }
+    h.pdfPasswordPending = false;
     h.error = e.message || "No pude leer ese PDF.";
-    if (/tiene clave|clave no abrió/i.test(h.error)) h.showPassword = true;
+    if (/tiene clave|clave no abrió|se abre solo/i.test(h.error)) h.showPassword = true;
     renderHechizo();
+    const pw = $("#hz-password");
+    if (pw && h.showPassword) {
+      pw.focus();
+      try { pw.setSelectionRange(pw.value.length, pw.value.length); } catch { /* sin selección */ }
+    }
   }
 }
 async function hechizoReadImage(file) {
   const h = hechizo;
+  clearTimeout(h.pdfPasswordTimer);
+  h.pdfPassword = "";
   h.file = file;
   h.sourceKind = "image";
   h.busy = "Leyendo tu imagen…";
@@ -5013,12 +5297,12 @@ async function hechizoReadImage(file) {
       if (btn) btn.textContent = msg;
     });
     if (text.replace(/\s+/g, "").length < 10) {
-      throw new Error("No pude leer esa imagen. Prueba otra foto o llena a mano.");
+      throw new Error("No se vio texto en esa imagen. Sube una captura nítida y completa, o el PDF del estado.");
     }
     applyHechizoPreview(buildImportPreview(parseStatementText(text, "image"), "image"), "image");
   } catch (e) {
     h.busy = "";
-    h.error = e.message || "No pude leer esa imagen.";
+    h.error = e?.message || "No cargó el lector de imágenes. Revisa tu internet y reintenta; si sigue, sube el PDF.";
     renderHechizo();
   }
 }
@@ -5032,9 +5316,34 @@ function bindHechizo() {
     const f = pdfInput.files?.[0];
     if (!f) return;
     if (f.size > 15 * 1024 * 1024) { h.error = "PDF muy pesado (máx. 15 MB)."; renderHechizo(); return; }
+    clearTimeout(h.pdfPasswordTimer);
+    h.pdfPassword = "";
+    h.showPassword = false;
     h.file = f;
     void hechizoReadPdf();
   });
+  const pwInput = $("#hz-password");
+  if (pwInput) {
+    pwInput.addEventListener("input", () => {
+      h.pdfPassword = pwInput.value;
+      if (h.error) {
+        h.error = "";
+        document.querySelector(".sheet .error-box")?.remove();
+      }
+      clearTimeout(h.pdfPasswordTimer);
+      if (!h.file || !pwInput.value.trim()) return;
+      // Al escribir/pegar la clave se abre solo, sin tocar otro botón.
+      h.pdfPasswordTimer = setTimeout(() => {
+        if (hechizo === h && h.pdfPassword === pwInput.value) void hechizoReadPdf();
+      }, 650);
+    });
+    pwInput.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      clearTimeout(h.pdfPasswordTimer);
+      void hechizoReadPdf();
+    });
+  }
   const onImage = (input) => () => {
     const f = input.files?.[0];
     if (!f) return;
@@ -5373,8 +5682,9 @@ document.addEventListener("click", async (e) => {
       case "hz-pick-camera": $("#hz-camera")?.click(); break;
       case "hz-pick-pdf": $("#hz-pdf")?.click(); break;
       case "hz-read-pdf": await hechizoReadPdf(); break;
-      case "hz-show-password": hechizo.showPassword = true; renderHechizo(); break;
+      case "hz-show-password": hechizo.showPassword = true; renderHechizo(); $("#hz-password")?.focus(); break;
       case "hz-manual": {
+        clearTimeout(hechizo.pdfPasswordTimer); hechizo.pdfPassword = "";
         hechizo.sourceKind = "image";
         hechizo.preview = {
           bank: "", accountLast4: "", currency: "DOP", documentKind: "other", statementKind: "other",
@@ -5396,6 +5706,7 @@ document.addEventListener("click", async (e) => {
         break;
       }
       case "hz-manual-afi": {
+        clearTimeout(hechizo.pdfPasswordTimer); hechizo.pdfPassword = "";
         const afiAcc = data.accounts.find((a) => /afi/i.test(`${a.name} ${a.bank}`));
         hechizo.preview = {
           bank: "AFI Universal", accountLast4: afiAcc?.last4 || "", currency: "DOP",

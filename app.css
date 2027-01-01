@@ -278,7 +278,7 @@ nav.tabs button[aria-current="true"] .pill{background:var(--pink)}
 
 /* --- Hechizo lector: filas importadas --------------------------------------
    rounded-2xl border border-border bg-white p-3; emparejada: borde verde. */
-.import-rows{display:grid;gap:.5rem;max-height:45vh;overflow-y:auto;padding-right:.25rem}
+.import-rows{display:flex;flex-direction:column;gap:.5rem;max-height:45dvh;overflow-y:auto;padding-right:.25rem}
 .import-row{border:1px solid var(--border);border-radius:1rem;background:#fff;padding:.75rem}
 .import-row.matched{border-color:#86efac;background:var(--green-bg)}
 .import-row .top{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:start;gap:.5rem}
@@ -493,4 +493,4 @@ main{padding-bottom:calc(8.75rem + env(safe-area-inset-bottom))}
 @media(max-width:380px){.pocima-notice{padding:.625rem .75rem}}
 
 /* pocima-v24-hechizo-form: vista previa sin encimes en teléfono */
-.import-row{min-width:0;overflow:hidden}.import-row .top{grid-template-columns:auto minmax(0,1fr) auto}.import-row .concept,.import-row .amount,.import-row .input{max-width:100%;box-sizing:border-box}.import-row .amount-row{flex-wrap:wrap}.import-row .check{align-items:flex-start;white-space:normal}.import-row .grid2>*{min-width:0}
+.import-row{min-width:0;flex:0 0 auto;min-height:max-content}.import-row .top{grid-template-columns:auto minmax(0,1fr) auto}.import-row .concept,.import-row .amount,.import-row .input{max-width:100%;box-sizing:border-box}.import-row .amount-row{flex-wrap:wrap}.import-row .check{align-items:flex-start;white-space:normal}.import-row .grid2>*{min-width:0}
