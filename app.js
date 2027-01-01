@@ -1946,7 +1946,8 @@ function classifyRow(concept, direction, statementKind, modelType) {
   const c = norm(concept);
   if (isReversalConcept(concept)) return "reversal";
   if (isRefundConcept(concept)) return "refund";
-  if (/(comision|cargo por|mantenimiento|anualidad|impuesto|itbis|dgii|interes.*financiamiento|mora)/.test(c) && direction === "debit") return "fee";
+  if (/(cargo mensual|uso de td|manejo de cuenta|comision|cargo por|mantenimiento|anualidad|impuesto|itbis|dgii|interes.*financiamiento|mora)/.test(c) && direction === "debit") return "fee";
+  if (/pago intereses|intereses cta|interes acreditado/.test(c) && direction === "credit") return "interest";
   if (statementKind === "credit_card") {
     if (direction === "credit" && /(cashback|cash back|recompensa)/.test(c)) return "cashback";
     if (direction === "credit" && /ajuste a favor/.test(c)) return "income";
@@ -1958,7 +1959,8 @@ function classifyRow(concept, direction, statementKind, modelType) {
   if (direction === "debit" && /(pago.*tarjeta|pago tc\b)/.test(c)) return "card_payment";
   if (direction === "debit" && /(pago.*prestamo|abono.*prestamo|cuota.*prestamo)/.test(c)) return "loan_payment";
   if (direction === "credit" && /(prestamo recibido|desembolso.*prestamo)/.test(c)) return "loan_received";
-  if (/(transferencia|pago al instante|lbtr|ach|aporte afi|aporte bdi|aporte|inversion)/.test(c)) return "transfer";
+  if (/^(transf|transferencia)\b/.test(c) || /(pago a cta\.? ?destino|transferencia recibida|pago al instante|lbtr|ach|aporte afi|aporte bdi|aporte|inversion)/.test(c)) return "transfer";
+  if (direction === "debit" && /^(banco (popular|bhd|banreservas)|retiro)/.test(c)) return "transfer";
   if (/interes/.test(c) && direction === "credit") return "interest";
   if (direction === "credit" && modelType === "expense") return "income";
   if (direction === "debit" && modelType === "income") return "expense";
@@ -1966,7 +1968,7 @@ function classifyRow(concept, direction, statementKind, modelType) {
 }
 function suggestCategoryName(concept, type, direction) {
   const c = norm(concept);
-  if (type === "fee") return "Comisiones";
+  if (type === "fee") return /(cargo mensual|uso de td|manejo de cuenta|anualidad)/.test(c) ? "Cargos extras" : "Comisiones";
   if (type === "interest") return "Intereses";
   if (type === "cashback" || type === "cashback_pending") return "Cashback/recompensas";
   if (type === "reversal") return ""; // categoría del original o Sin categoría
@@ -1977,7 +1979,7 @@ function suggestCategoryName(concept, type, direction) {
     ["Internet y cel", /(claro|altice|internet|telefono|celular|recarga|viva|wind|telecable|fibra)/],
     ["Salud", /(farmacia|medico|clinica|hospital|laboratorio|salud|dental|odontolog|optica|seguro medico)/],
     ["Colegio", /\b(colegio|escuela|matricula|uniforme|libro escolar|utiles)\b/],
-    ["Comida", /\b(supermercado|colmado|mercado|comida|restaurante|pizzeria|burger|pollo|carne|panaderia|cafeteria|delivery|pedidosya|uber eats|bravo|jumbo|sirena|ole|plaza lama|pricesmart)\b/],
+    ["Comida", /(supermarket|supermercado|minimarket|colmado|mercado|comida|restaurante|pizzeria|burger|pollo|carne|panaderia|cafeteria|delivery|pedidosya|uber eats|bravo|jumbo|sirena|ole|plaza lama|pricesmart)/],
     ["Chucherías", /(chucheria|dulce|helado|snack|galleta|chocolate|refresco)/],
     ["Temu/compras personales", /(temu|shein|amazon|ebay|aliexpress|compra personal|tienda|mall|ropa|zapato|bolso)/],
     ["Ocio/viajes", /(roblox|paypal|netflix|spotify|youtube|disney|hbo|cine|juego|viaje|hotel|vuelo|airbnb|ocio)/],
@@ -1989,7 +1991,9 @@ function suggestCategoryName(concept, type, direction) {
   return "";
 }
 function detectBankName(text) {
-  const f = norm(text);
+  const raw = String(text || "");
+  // El logo puede ser imagen (Banfondesa): el IBAN DO..ACFE lo identifica.
+  if (/\bDO\d{2}ACFE\d/i.test(raw.replace(/\s+/g, ""))) return "Banfondesa";
   const aliases = [
     ["AFI Universal", /(afi universal|universal liquidez)/],
     ["Banfondesa", /banfondesa/],
@@ -1998,12 +2002,19 @@ function detectBankName(text) {
     ["Qik", /\bqik\b/],
     ["BDI", /(banco bdi|\bbdi\b)/],
   ];
-  let best = "", bestAt = Infinity;
-  for (const [name, re] of aliases) {
-    const m = f.match(re);
-    if (m && m.index < bestAt) { best = name; bestAt = m.index; }
-  }
-  return best;
+  const findIn = (chunk) => {
+    const f = norm(chunk); let best = "", bestAt = Infinity;
+    for (const [name, re] of aliases) {
+      const m = f.match(re);
+      if (m && m.index < bestAt) { best = name; bestAt = m.index; }
+    }
+    return best;
+  };
+  // Banco del encabezado, antes de la tabla: un cajero/comercio Popular
+  // dentro de los movimientos NO convierte el estado en Popular.
+  const tableAt = norm(raw).search(/fecha\s+referencia\s+descripcion/);
+  const header = tableAt > 0 ? raw.slice(0, tableAt) : raw.split(/\n/).slice(0, 8).join("\n");
+  return findIn(header) || (tableAt > 0 ? "" : findIn(raw));
 }
 function labeledMoney(raw, labels) {
   for (const label of labels) {
@@ -2095,11 +2106,31 @@ async function extractPdfText(file, password) {
       const x = item.transform[4] ?? 0;
       const y = Math.round((item.transform[5] ?? 0) / 3) * 3;
       if (!lines.has(y)) lines.set(y, []);
-      lines.get(y).push({ x, str: item.str.trim() });
+      lines.get(y).push({ x, w: item.width || 0, str: item.str.trim() });
     }
-    pages.push([...lines.entries()].sort((a, b) => b[0] - a[0])
-      .map(([, parts]) => parts.sort((a, b) => a.x - b.x).map((part) => part.str).join(" "))
-      .join("\n"));
+    const sortedLines = [...lines.entries()].sort((a, b) => b[0] - a[0])
+      .map(([, parts]) => parts.sort((a, b) => a.x - b.x));
+    // Columnas Débito/Crédito/Saldo por posición real: al unir el texto
+    // se perdería si un monto entra o sale. Se marca [D]/[C]/[S].
+    let cols = null;
+    pages.push(sortedLines.map((parts) => {
+      const words = parts.map((part) => norm(part.str));
+      const di = words.findIndex((w) => w === "debito");
+      const ci = words.findIndex((w) => w === "credito");
+      const si = words.findIndex((w) => w === "saldo" || w === "balance");
+      if (di >= 0 && ci > di && si > ci) {
+        const center = (part) => part.x + (part.w || 0) / 2;
+        cols = { dc: (center(parts[di]) + center(parts[ci])) / 2,
+          cs: (center(parts[ci]) + center(parts[si])) / 2 };
+      }
+      return parts.map((part) => {
+        if (cols && /^-?[\d]{1,3}(?:[.,]\d{3})*[.,]\d{2}$|^-?\d+[.,]\d{2}$/.test(part.str)) {
+          const c = part.x + (part.w || 0) / 2;
+          return `${c < cols.dc ? "[D]" : c < cols.cs ? "[C]" : "[S]"}${part.str}`;
+        }
+        return part.str;
+      }).join(" ");
+    }).join("\n"));
     page.cleanup();
   }
   try { await pdf.destroy(); } catch { /* ya cerrado */ }
@@ -2346,8 +2377,11 @@ function parseStatementText(text, sourceKind) {
   const raw = String(text || "");
   const flat = norm(raw);
   const bank = detectBankName(raw);
+  const labeledAccount = raw.match(/(?:n[uú]mero de cuenta|cuenta n[uú]mero|account number)\s*:?\s*([0-9-]{6,30})/i);
+  const ibanAccount = raw.replace(/\s+/g, "").match(/\bDO\d{2}[A-Z]{4}(\d{10,24})\b/i);
   const last4Match = raw.match(/(?:\*{2,}|x{2,}|···|\.\.\.)\s*(\d{4})\b/) || raw.match(/(?:cuenta|tarjeta)[^\d]{0,20}(\d{4})\b/i);
-  const accountLast4 = last4Match ? last4Match[1] : "";
+  const accountDigits = (labeledAccount?.[1] || ibanAccount?.[1] || "").replace(/\D/g, "");
+  const accountLast4 = accountDigits ? accountDigits.slice(-4) : (last4Match ? last4Match[1] : "");
   const isCard = /(tarjeta de credito|credito disponible|limite de credito|pago minimo|fecha de corte)/.test(flat);
   const isFund = /afi|fondo/.test(flat);
   const afi = parseAfiStatement(raw);
@@ -2367,8 +2401,8 @@ function parseStatementText(text, sourceKind) {
     const m = raw.match(re);
     return m ? parseAmountToken(m[1]) : null;
   };
-  const closingCents = findMoney(/(?:balance actual|balance final|saldo actual|total a pagar|deuda actual)[^\d-]{0,25}(-?[\d.,]+)/i);
-  const openingCents = findMoney(/(?:balance anterior|balance inicial|saldo anterior|saldo inicial)[^\d-]{0,25}(-?[\d.,]+)/i);
+  const closingCents = findMoney(/(?:saldo final(?: del periodo)?|balance actual|balance final|saldo actual|total a pagar|deuda actual)[^\d-]{0,35}(?:\[[DCS]\])?\s*(-?[\d.,]+)/i);
+  const openingCents = findMoney(/(?:saldo inicial(?: del periodo)?|balance anterior|balance inicial|saldo anterior)[^\d-]{0,35}(?:\[[DCS]\])?\s*(-?[\d.,]+)/i);
   const availableCents = findMoney(/(?:credito disponible|disponible)[^\d-]{0,25}(-?[\d.,]+)/i);
   const minimumPaymentCents = findMoney(/pago m[ií]nimo[^\d-]{0,25}(-?[\d.,]+)/i);
   const totalPaymentCents = findMoney(/pago total[^\d-]{0,25}(-?[\d.,]+)/i);
@@ -2378,14 +2412,42 @@ function parseStatementText(text, sourceKind) {
   const fundUnitsMicro = isFund && unitsMatch ? Math.round((parseFloat(unitsMatch[1].replace(/,/g, "")) || 0) * 1e6) : 0;
   const quotaValueMicro = isFund && quotaMatch ? Math.round((parseFloat(quotaMatch[1].replace(/,/g, "")) || 0) * 1e6) : 0;
 
-  const yearGuess = Number((raw.match(/\b(20\d{2})\b/) || [])[1] || todayDO().slice(0, 4));
+  const parseSpanishDate = (tok) => {
+    const m = String(tok || "").match(/(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\.?\s+(\d{4})/i);
+    if (!m) return "";
+    const d = `${m[3]}-${String(MONTHS_ES[m[2].toLowerCase()]).padStart(2, "0")}-${String(m[1]).padStart(2, "0")}`;
+    return isValidDate(d) ? d : "";
+  };
+  const periodStartLabel = parseSpanishDate((raw.match(/desde\s*:?\s*([^\n]+)/i) || [])[1]) ||
+    parseSpanishDate((raw.match(/resumen entre\s*:?\s*([^\n]+)/i) || [])[1]);
+  const periodEndLabel = parseSpanishDate((raw.match(/hasta\s*:?\s*([^\n]+)/i) || [])[1]) ||
+    parseSpanishDate(((raw.match(/resumen entre\s*:?\s*[^\n]*?[-–]\s*([^\n]+)/i) || [])[1]));
+  const yearGuess = Number((periodStartLabel || periodEndLabel).slice(0, 4)) ||
+    Number((raw.match(/\b(20\d{2})\b/) || [])[1] || todayDO().slice(0, 4));
   const rows = [];
-  const dateRe = /(\d{4})-(\d{2})-(\d{2})|(\d{1,2})[\/\-.](\d{1,2})(?:[\/\-.](\d{2,4}))?|(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*(?:\s+(?:de\s+)?(\d{4}))?/i;
+  const dateRe = /(\d{4})-(\d{2})-(\d{2})|(\d{1,2})[\/\-.](\d{1,2})(?:[\/\-.](\d{2,4}))?|(\d{1,2})\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\.?(?:\s+(?:de\s+)?(\d{4}))?/i;
+  let prevBalanceCents = openingCents;
   for (const lineRaw of raw.split(/\n+/)) {
     const line = lineRaw.replace(/\s+/g, " ").trim();
-    if (line.length < 6) continue;
+    if (line.length < 3) continue;
     const dm = line.match(dateRe);
-    if (!dm) continue;
+    const isSummary = /^(cuenta estandar|resumen entre|saldo (inicial|final)|total de (debitos|creditos)|monto en transito|fecha referencia)/i.test(norm(line));
+    if (!dm) {
+      // Concepto partido en otra línea (ej. "OLE BSANTO DOMINGODO",
+      // "POR USO DE TD", "AHORROS"): se une a la fila anterior.
+      if (rows.length && !isSummary && !/^(estado de cuenta|pagina|desde|hasta|numero de cuenta|tipo de cuenta)/i.test(norm(line)) &&
+          !/^\d{1,2}\s+(ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic)/i.test(line)) {
+        const extra = line.replace(/\[[DCS]\]-?[\d.,]+/g, "").trim();
+        if (extra && extra.length <= 80 && !rows[rows.length - 1].concept.endsWith(extra)) {
+          rows[rows.length - 1].concept = `${rows[rows.length - 1].concept} ${extra}`.slice(0, 160);
+          const r = rows[rows.length - 1];
+          r.type = classifyRow(r.concept, r.direction, statementKind, r.direction === "credit" ? "income" : "expense");
+          r.categoryName = suggestCategoryName(r.concept, r.type, r.direction);
+        }
+      }
+      continue;
+    }
+    if (isSummary || /^(desde|hasta)\b/i.test(norm(line))) continue;
     let date = "";
     if (dm[1]) date = `${dm[1]}-${dm[2]}-${dm[3]}`;
     else if (dm[4]) {
@@ -2395,49 +2457,74 @@ function parseStatementText(text, sourceKind) {
       date = `${dm[9] || yearGuess}-${String(MONTHS_ES[dm[8].toLowerCase()]).padStart(2, "0")}-${String(dm[7]).padStart(2, "0")}`;
     }
     if (!isValidDate(date)) continue;
+    if (periodStartLabel && (date < periodStartLabel || date > periodEndLabel)) continue;
     const rest = line.slice(dm.index + dm[0].length).trim();
-    const amounts = [...rest.matchAll(/(-?[\d]{1,3}(?:[.,]\d{3})*[.,]\d{2}|-?\d+[.,]\d{2})\s*(CR|DR|\+|-)?/gi)];
+    const amounts = [...rest.matchAll(/(\[D\]|\[C\]|\[S\])?\s*(-?[\d]{1,3}(?:[.,]\d{3})*[.,]\d{2}|-?\d+[.,]\d{2})(?:\s*(CR|DR)|([+-]))?/gi)];
     if (!amounts.length) continue;
-    // Último monto = balance si hay dos; el movimiento es el primero de los dos últimos.
-    let amountCents = parseAmountToken(amounts[amounts.length - 1][1]);
-    let balanceAfterCents = null;
-    let conceptEnd = amounts[amounts.length - 1].index;
-    if (amounts.length >= 2) {
-      balanceAfterCents = amountCents;
-      amountCents = parseAmountToken(amounts[amounts.length - 2][1]);
-      conceptEnd = amounts[amounts.length - 2].index;
+    const marked = amounts.filter((a) => a[1]);
+    let amountCents, balanceAfterCents = null, conceptEnd, columnDirection = "";
+    if (marked.length) {
+      const saldo = marked.find((a) => a[1] === "[S]");
+      const mov = marked.find((a) => a[1] === "[D]" || a[1] === "[C]");
+      if (!mov) continue;
+      amountCents = parseAmountToken(mov[2]);
+      columnDirection = mov[1] === "[C]" ? "credit" : "debit";
+      balanceAfterCents = saldo ? Math.sign(Number(saldo[2].replace(/,/g, "")) || 1) * parseAmountToken(saldo[2]) : null;
+      conceptEnd = mov.index;
+    } else {
+      amountCents = parseAmountToken(amounts[amounts.length - 1][2]);
+      conceptEnd = amounts[amounts.length - 1].index;
+      if (amounts.length >= 2) {
+        const balTok = amounts[amounts.length - 1][2];
+        balanceAfterCents = Math.sign(Number(balTok.replace(/,/g, "")) || 1) * amountCents;
+        amountCents = parseAmountToken(amounts[amounts.length - 2][2]);
+        conceptEnd = amounts[amounts.length - 2].index;
+      }
     }
     if (!amountCents) continue;
     let concept = rest.slice(0, conceptEnd).replace(/[|•]+/g, " ").replace(/\s+/g, " ").trim();
-    concept = concept.replace(/^(RD\$|US\$|\$)\s*/i, "").slice(0, 160);
+    let reference = "";
+    const refMatch = concept.match(/^(\d{5,12})\s+(.+)$/);
+    if (refMatch) { reference = refMatch[1]; concept = refMatch[2]; }
+    concept = concept.replace(/^(RD\$|US\$|\$)\s*/i, "")
+      .replace(/^ND\s+/i, "").replace(/^N\/D\s+/i, "")
+      .replace(/\s*\+?\d{9,}\b/g, "").replace(/:\s*$/, "").trim().slice(0, 160);
     if (!concept || /^(balance|saldo|total|subtotal|pago minimo|pago total|disponible|limite)/i.test(concept)) continue;
     const tail = rest.slice(conceptEnd);
     const cNorm = norm(concept);
     const reversalRow = isReversalConcept(concept);
-    let direction = "debit";
-    if (/\bDR\b/i.test(tail)) direction = "debit";
-    else if (/\bCR\b/i.test(tail) || /(cashback|recompensa|transferencia recibida|deposito recibido|abono recibido|credito a favor|interes acreditado|ganancia|rendimiento|salario|sueldo|nomina|devolucion|reembolso|refund|purchase returns?)/.test(cNorm)) {
+    let direction = columnDirection || "debit";
+    if (!columnDirection && balanceAfterCents != null && prevBalanceCents != null) {
+      const delta = balanceAfterCents - prevBalanceCents;
+      if (Math.abs(Math.abs(delta) - amountCents) <= 1 && delta !== 0) {
+        direction = statementKind === "credit_card"
+          ? (delta > 0 ? "debit" : "credit")
+          : (delta > 0 ? "credit" : "debit");
+      }
+    }
+    if (!columnDirection && /\bDR\b/i.test(tail)) direction = "debit";
+    else if (!columnDirection && (/\bCR\b/i.test(tail) || /(cashback|recompensa|transferencia recibida|deposito recibido|abono recibido|credito a favor|interes acreditado|pago intereses|ganancia|rendimiento|salario|sueldo|nomina|devolucion|reembolso|refund|purchase returns?)/.test(cNorm))) {
       direction = "credit";
     }
-    if (reversalRow && !/\b(DR|CR)\b/i.test(tail)) {
-      // Reverso de cargo/compra/transferencia/pago: vuelve (crédito).
-      // Reverso de depósito/ingreso: sale (débito). En el estado de la
-      // tarjeta, revertir un pago sube la deuda (débito en la tarjeta).
+    if (reversalRow && !columnDirection && !/\b(DR|CR)\b/i.test(tail)) {
       direction = /(deposito|ingreso|salario|sueldo|nomina|abono recibido|transferencia recibida)/.test(cNorm) &&
           !/(cargo|compra|transferencia enviada|pago)/.test(cNorm) ? "debit"
         : statementKind === "credit_card" && /(pago|abono)/.test(cNorm) &&
           !/(compra|cargo|comision)/.test(cNorm) ? "debit"
         : "credit";
     }
-    // En tarjeta, pago/abono baja deuda; en cuenta, pago de servicio/tarjeta/préstamo sale.
     if (!reversalRow && statementKind === "credit_card" && /(pago|abono)/.test(cNorm)) direction = "credit";
     const modelType = direction === "credit" ? "income" : "expense";
     const type = classifyRow(concept, direction, statementKind, modelType);
-    // Comisión sola: el concepto dice reverso de comisión y nada más.
     const commissionOnly = type === "reversal" && /comision/.test(cNorm) &&
       !/(transferencia|pago|compra|cargo|prestamo)/.test(cNorm.replace(/comision/g, ""));
+    const isAtm = type === "transfer" && direction === "debit" && /^(banco (popular|bhd|banreservas)|retiro)/i.test(cNorm);
+    if (isAtm && !/^retiro/i.test(concept)) concept = `Retiro cajero ${concept}`;
     rows.push({
-      date, concept, amountCents, commissionCents: 0, commissionSource: "", direction, type,
+      date, concept, amountCents, commissionCents: 0,
+      // En un estado, la comisión/impuesto viene como fila propia o no
+      // viene: nunca se inventa 0.20% encima del monto del estado.
+      commissionSource: "documento", direction, type,
       commissionReversedCents: commissionOnly ? amountCents : 0,
       commissionMentioned: type === "reversal" && /comision/.test(cNorm) ? 1 : 0,
       linkedMovementId: null, originalMovementId: null, originalType: "",
@@ -2445,10 +2532,11 @@ function parseStatementText(text, sourceKind) {
       originalDate: extractOriginalDate(line, yearGuess),
       currency: /US\$/i.test(line) ? "USD" : currency,
       categoryId: null, categoryName: suggestCategoryName(concept, type, direction), balanceAfterCents,
-      reference: extractReference(line), suggestedToAccountId: null, matchMovementId: null, matchLabel: "",
-      destinationName: "", destinationBank: "", destinationLast4: "",
+      reference: reference || extractReference(line), suggestedToAccountId: null, matchMovementId: null, matchLabel: "",
+      destinationName: isAtm ? "Efectivo" : "", destinationBank: "", destinationLast4: "",
       isAccumulatedGain: false,
     });
+    if (balanceAfterCents != null) prevBalanceCents = balanceAfterCents;
   }
   // Comprobante/recibo: formulario según tipo, no fila genérica.
   const docDate = extractDocumentDate(raw, yearGuess) || todayDO();
@@ -2590,7 +2678,7 @@ function parseStatementText(text, sourceKind) {
       : rows.length > 1 ? "statement" : "receipt",
     reference: docReference, originName, destinationName, destinationBank,
     statementKind,
-    periodStart: periodDates[0] || "", periodEnd: periodDates[periodDates.length - 1] || "",
+    periodStart: periodStartLabel || periodDates[0] || "", periodEnd: periodEndLabel || periodDates[periodDates.length - 1] || "",
     cutDate: "", dueDate: "",
     openingCents, closingCents, minimumPaymentCents, totalPaymentCents, availableCents,
     fundUnitsMicro, quotaValueMicro, accumulatedGainCents: gainCents,
@@ -2724,7 +2812,7 @@ function buildImportPreview(extracted, sourceKind) {
   if (!suggested && extracted.afi) {
     suggested = data.accounts.find((a) => /afi/i.test(`${a.name} ${a.bank}`)) || null;
   }
-  if (!suggested && bankNorm && !last4) {
+  if (!suggested && bankNorm) {
     const candidates = data.accounts.filter((a) => norm(a.bank) === bankNorm && a.currency === extracted.currency &&
       (extracted.statementKind === "credit_card" ? a.kind === "credit" : a.kind !== "credit"));
     suggested = candidates.length === 1 ? candidates[0] : null;
@@ -2779,14 +2867,17 @@ function buildImportPreview(extracted, sourceKind) {
     }
     let dest = null;
     if (["transfer", "card_payment"].includes(r.type) && r.direction === "debit") {
-      dest = data.accounts.find((a) => a.id !== suggested?.id && r.destinationLast4 && a.last4 === r.destinationLast4) ||
+      const rec = suggested ? data.recurrents.find((x) => x.active && x.type === r.type &&
+        x.accountId === suggested.id && x.amountCents === r.amountCents && x.toAccountId) : null;
+      if (rec) dest = data.accounts.find((a) => a.id === rec.toAccountId && a.id !== suggested.id) || null;
+      dest = dest || data.accounts.find((a) => a.id !== suggested?.id && r.destinationLast4 && a.last4 === r.destinationLast4) ||
         data.accounts.find((a) => a.id !== suggested?.id && r.destinationBank && norm(a.bank) === norm(r.destinationBank) &&
           (r.type === "card_payment" ? a.kind === "credit" : true) &&
           data.accounts.filter((x) => x.id !== suggested?.id && norm(x.bank) === norm(r.destinationBank)).length === 1) ||
         data.accounts.find((a) => a.id !== suggested?.id && r.destinationName &&
-          conceptSimilar(a.name, r.destinationName)) || null;
+          (norm(a.name) === norm(r.destinationName) || conceptSimilar(a.name, r.destinationName))) || null;
     }
-    const commissionCents = r.commissionSource === "documento" ? r.commissionCents
+    const commissionCents = r.commissionSource === "documento" ? (r.commissionCents || 0)
       : ["transfer", "card_payment", "loan_payment"].includes(r.type) && r.direction === "debit" && suggested
         ? suggestedCommission(r.type, r.amountCents, suggested, dest)
         : r.commissionCents || 0;
@@ -2796,9 +2887,8 @@ function buildImportPreview(extracted, sourceKind) {
     if (!(r.amountCents > 0)) reviewReasons.push("monto");
     if (!isValidDate(r.date)) reviewReasons.push("fecha");
     if (r.currency !== extracted.currency) reviewReasons.push("moneda");
-    if (!["transfer", "card_payment", "reversal"].includes(r.type) && !cat) reviewReasons.push("categoría");
-    if (["transfer", "card_payment"].includes(r.type) && r.direction === "debit" && !dest && !r.destinationName) reviewReasons.push("destino");
-    if (["transfer", "card_payment", "loan_payment"].includes(r.type) && r.direction === "debit" && !r.commissionSource && r.commissionCents === 0 && suggested?.kind !== "cash") reviewReasons.push("comisión");
+    // Sin categoría es válido y Tercero también: no bloquean guardar.
+    if (r.type === "card_payment" && r.direction === "debit" && !dest) reviewReasons.push("destino");
     const out = {
       ...r,
       reviewReasons, reviewed: reviewReasons.length === 0,
@@ -2875,7 +2965,7 @@ function buildImportPreview(extracted, sourceKind) {
   const seen = new Set();
   let hasDup = false;
   for (const r of rows) {
-    const key = r.reference ? `ref:${r.reference}` : `${r.date}|${r.amountCents}|${norm(r.concept)}`;
+    const key = `${r.date}|${r.amountCents}|${r.direction}|${norm(r.concept)}|${r.reference || ""}`;
     if (r.amountCents > 0 && seen.has(key)) {
       hasDup = true;
       r.include = false;
@@ -4714,8 +4804,8 @@ function renderHechizo() {
     }
     inner = `<div class="form">
       <div class="small">
-        <p><b>${esc(p.bank || docLabel)}</b>${p.bank && p.documentKind !== "statement" ? ` · ${docLabel}` : ""}${p.statementKind === "credit_card" ? " · Tarjeta de crédito" : ""}${p.accountLast4 ? ` ···${esc(p.accountLast4)}` : ""} · ${p.currency === "USD" ? "US$" : "RD$"}${p.periodStart ? ` · ${p.periodStart} a ${p.periodEnd}` : ""}</p>
-        ${(p.closingCents != null || p.availableCents != null || p.minimumPaymentCents != null || p.totalPaymentCents != null) ? `<p class="dim" style="margin-top:.25rem">${p.closingCents != null ? `${p.statementKind === "credit_card" ? "deuda" : "balance"} ${fmt(p.closingCents, p.currency)}` : ""}${p.availableCents != null ? ` · disp. ${fmt(p.availableCents, p.currency)}` : ""}${p.minimumPaymentCents != null ? ` · pago mínimo ${fmt(p.minimumPaymentCents, p.currency)}` : ""}${p.totalPaymentCents != null ? ` · pago total ${fmt(p.totalPaymentCents, p.currency)}` : ""}</p>` : ""}
+        <p><b>${esc(p.bank || docLabel)}</b>${p.bank && p.documentKind !== "statement" ? ` · ${docLabel}` : ""}${p.statementKind === "credit_card" ? " · Tarjeta de crédito" : ""}${p.accountLast4 ? ` ···${esc(p.accountLast4)}` : ""} · ${p.currency === "USD" ? "US$" : "RD$"}${p.periodStart ? ` · ${dateLabel(p.periodStart)} ${p.periodStart.slice(0, 4)} a ${dateLabel(p.periodEnd)} ${p.periodEnd.slice(0, 4)}` : ""}</p>
+        ${(p.openingCents != null && p.closingCents != null) ? `<p class="dim" style="margin-top:.25rem">Saldo ${fmt(p.openingCents, p.currency)} → ${fmt(p.closingCents, p.currency)}${balanceOk ? " ✓ cuadra" : ""}</p>` : (p.closingCents != null || p.availableCents != null || p.minimumPaymentCents != null || p.totalPaymentCents != null) ? `<p class="dim" style="margin-top:.25rem">${p.closingCents != null ? `${p.statementKind === "credit_card" ? "deuda" : "saldo"} ${fmt(p.closingCents, p.currency)}` : ""}${p.availableCents != null ? ` · disp. ${fmt(p.availableCents, p.currency)}` : ""}${p.minimumPaymentCents != null ? ` · pago mínimo ${fmt(p.minimumPaymentCents, p.currency)}` : ""}${p.totalPaymentCents != null ? ` · pago total ${fmt(p.totalPaymentCents, p.currency)}` : ""}</p>` : ""}
       </div>
       ${field("Cuenta", `<select class="input" id="hz-account" aria-label="Cuenta del movimiento">
         <option value="">Elige la cuenta…</option>
@@ -4731,17 +4821,19 @@ function renderHechizo() {
         ${h.rows.map((r, i) => `<div class="import-row ${r.matchMovementId ? "matched" : ""}">
           <div class="top">
             <input type="checkbox" data-hz="include" data-i="${i}" ${r.include ? "checked" : ""} aria-label="Incluir ${esc(r.concept || "movimiento")}">
-            <span style="flex:1;min-width:0">
+            <span class="concept-wrap">
               <label class="tiny dim">Concepto</label>
               <input class="concept" data-hz="concept" data-i="${i}" aria-label="Concepto del movimiento" placeholder="Ej. compra, pago, aporte" value="${esc(r.concept)}">
-              <span class="small dim" style="display:block">${r.direction === "credit" ? "entra" : "sale"} · ${TYPE_LABEL[r.type]}${r.matchLabel ? ` · ${esc(r.matchLabel)}` : ""}</span>
-              ${r.reviewReasons?.length ? `<span class="small" style="display:block;color:#991b1b"><b>Revisar:</b> ${esc(r.reviewReasons.join(", "))}</span>
-              <label class="check" style="margin-top:.25rem"><input type="checkbox" data-hz="reviewed" data-i="${i}" ${r.reviewed ? "checked" : ""} aria-label="Confirmo que revisé esta fila"><span>Confirmo que lo revisé</span></label>` : ""}
             </span>
-            <span><label class="tiny dim">Monto</label>
-            <input class="amount" data-hz="amount" data-i="${i}" aria-label="Monto del movimiento" inputmode="decimal" placeholder="0.00" value="${r.amountCents ? toInput(r.amountCents) : ""}"></span>
             <button type="button" class="icon-btn soft" aria-label="Quitar fila" data-action="hz-remove-row" data-i="${i}">${icon("x", 14)}</button>
           </div>
+          <div class="amount-row">
+            <span class="small dim">${r.direction === "credit" ? "entra" : "sale"} · ${TYPE_LABEL[r.type]}${r.matchLabel ? ` · ${esc(r.matchLabel)}` : ""}</span>
+            <label class="amount-wrap"><span class="tiny dim">Monto</span>
+            <input class="amount" data-hz="amount" data-i="${i}" aria-label="Monto del movimiento" inputmode="decimal" placeholder="0.00" value="${r.amountCents ? toInput(r.amountCents) : ""}"></label>
+          </div>
+          ${r.reviewReasons?.length ? `<span class="small" style="display:block;color:#991b1b;margin-top:.35rem"><b>Revisar:</b> ${esc(r.reviewReasons.join(", "))}</span>
+          <label class="check" style="margin-top:.35rem"><input type="checkbox" data-hz="reviewed" data-i="${i}" ${r.reviewed ? "checked" : ""} aria-label="Confirmo que revisé esta fila"><span>Confirmo que lo revisé</span></label>` : ""}
           <div class="grid2">
             <input class="input" type="date" data-hz="date" data-i="${i}" aria-label="Fecha del movimiento" value="${r.date}">
             <select class="input" data-hz="type" data-i="${i}" aria-label="Tipo del movimiento">
@@ -4772,11 +4864,7 @@ function renderHechizo() {
               ${data.accounts.filter((a) => a.id !== Number(h.accountId)).map((a) =>
                 `<option value="${a.id}" ${String(r.toAccountId ?? "") === String(a.id) ? "selected" : ""}>→ ${esc(a.name)}${a.last4 ? ` ···${esc(a.last4)}` : ""}</option>`).join("")}
             </select></div>` : ""}
-          ${r.balanceAfterCents != null ? `<div class="small" style="display:flex;align-items:center;gap:.5rem;margin-top:.5rem">
-            <span class="dim">Balance</span>
-            <input data-hz="balance" data-i="${i}" aria-label="Balance después del movimiento" inputmode="decimal"
-              style="width:7rem;border:1px solid var(--border);border-radius:.75rem;padding:.3rem .5rem;text-align:right"
-              placeholder="0.00" value="${moneyValue(r.balanceAfterCents)}"></div>` : ""}
+          ${r.balanceAfterCents != null ? `<p class="small dim" style="margin-top:.5rem">Saldo tras movimiento: ${fmt(r.balanceAfterCents, r.currency)}</p>` : ""}
         </div>`).join("")}
       </div>
       <button type="button" class="btn-soft" data-action="hz-add-row">${icon("plus", 16)} Añadir fila</button>
