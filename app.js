@@ -51,7 +51,8 @@ function shiftMonth(month, delta) {
   const d = new Date(y, m - 1 + delta, 15);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
-const monthLabel = (m) => new Date(`${m}-15T12:00:00`).toLocaleDateString("es-DO", { month: "long", year: "numeric" });
+const capFirst = (t) => t ? t[0].toUpperCase() + t.slice(1) : t;
+const monthLabel = (m) => capFirst(new Date(`${m}-15T12:00:00`).toLocaleDateString("es-DO", { month: "long", year: "numeric" }));
 const monthNameOnly = (m) => new Date(`${m}-15T12:00:00`).toLocaleDateString("es-DO", { month: "long" });
 const dateLabel = (d) => new Date(`${d}T12:00:00`).toLocaleDateString("es-DO", { day: "numeric", month: "short" });
 const shortAccountName = (name) => String(name || "").replace(/ corriente$/i, "");
@@ -3095,31 +3096,31 @@ function movementSign(m, data) {
     case "expense": case "fee": return { text: `−${amt}`, cls: "red" };
     case "refund":
       return acc?.kind === "credit"
-        ? { text: `-${amt} deuda`, cls: "green" }
+        ? { text: `-${amt} deuda`, cls: "green" }
         : { text: `+${amt}`, cls: "green" };
     case "reversal": {
       const t = m.originalType || "";
       if (["transfer", "card_payment", "loan_payment"].includes(t)) {
-        if (acc?.kind === "credit") return { text: `-${amt} deuda`, cls: "green" };
+        if (acc?.kind === "credit") return { text: `-${amt} deuda`, cls: "green" };
         if (!m.accountId && dst?.kind === "credit") {
-          return { text: `+${fmt(reversalPrincipalCents(m), m.currency)} deuda`, cls: "red" };
+          return { text: `+${fmt(reversalPrincipalCents(m), m.currency)} deuda`, cls: "red" };
         }
         return { text: `+${amt}`, cls: "green" };
       }
       if (acc?.kind === "credit") {
         return isReversalCreditBack(m)
-          ? { text: `-${amt} deuda`, cls: "green" }
-          : { text: `+${amt} deuda`, cls: "red" };
+          ? { text: `-${amt} deuda`, cls: "green" }
+          : { text: `+${amt} deuda`, cls: "red" };
       }
       return isReversalCreditBack(m)
         ? { text: `+${amt}`, cls: "green" }
         : { text: `−${amt}`, cls: "red" };
     }
-    case "cashback": return { text: `-${fmt(Math.abs(m.amountCents), m.currency)} deuda`, cls: "green" };
+    case "cashback": return { text: `-${fmt(Math.abs(m.amountCents), m.currency)} deuda`, cls: "green" };
     case "cashback_pending": return { text: `pend. ${amt}`, cls: "amber" };
     case "card_payment":
       return dst?.kind === "credit" && !m.accountId
-        ? { text: `-${amt} deuda`, cls: "green" }
+        ? { text: `-${amt} deuda`, cls: "green" }
         : { text: `−${amt}`, cls: "dim" };
     case "loan_payment": return { text: `−${amt}`, cls: "dim" };
     case "transfer":
@@ -3144,7 +3145,7 @@ function movementListHtml(movs, data, emptyText) {
       return s;
     }, 0);
     return `<details ${foldAttrs(`mov-${day}`)}>
-      <summary class="day-head fold-head"><span>${new Date(`${day}T12:00:00`).toLocaleDateString("es-DO", { weekday: "long", day: "numeric", month: "long" })}</span>
+      <summary class="day-head fold-head"><span>${capFirst(new Date(`${day}T12:00:00`).toLocaleDateString("es-DO", { weekday: "long", day: "numeric", month: "long" }))}</span>
       <span class="${net > 0 ? "green" : "red"}">${hasFlow && net !== 0 ? `${net > 0 ? "+" : "−"}${fmt(Math.abs(net))}` : ""}</span><span class="fold-arrow" aria-hidden="true">▾</span></summary>
       <div class="mov-list">${list.map((m) => {
         const sign = movementSign(m, data);
@@ -3487,7 +3488,7 @@ function mapaHtml(data) {
         <button type="button" class="btn-soft" aria-label="Mes anterior" data-action="month" data-delta="-1">${icon("chevL", 18)}</button>
         <button type="button" class="btn-soft" aria-label="Mes siguiente" data-action="month" data-delta="1">${icon("chevR", 18)}</button>
       </div></div>
-    <p class="bold" style="margin-bottom:1rem"><span style="text-transform:capitalize">${monthLabel(month)}</span> <span class="dim" style="font-weight:500">· ${monthTag}</span></p>
+    <p class="bold" style="margin-bottom:1rem"><span>${monthLabel(month)}</span> <span class="dim" style="font-weight:500">· ${monthTag}</span></p>
     <details ${foldAttrs("mapa-ingresos")}><summary class="section-head fold-head" style="margin-top:0"><h3>${icon("income", 20)} Ingresos esperados</h3><span class="small dim">recibido / esperado</span><span class="fold-arrow">▾</span></summary>
     <div class="grid-gap">${incomeCats.map(renderCategory).join("")}</div>
     ${(totalExpected > 0 || totalReceived > 0) ? `<p class="total-line">Total ${fmt(totalReceived)} / ${fmt(totalExpected)}</p>` : ""}</details>
