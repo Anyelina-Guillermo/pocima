@@ -482,7 +482,9 @@ main{padding-bottom:calc(8.75rem + env(safe-area-inset-bottom))}
   .mov{column-gap:.375rem;padding:.75rem .625rem}
 }
 
-/* Avisos flotantes: visibles donde esté, ancho según texto, 4 segundos */
-.banner{position:fixed;left:50%;bottom:6.25rem;transform:translateX(-50%);z-index:80;width:max-content;max-width:calc(100vw - 2rem);margin:0;box-shadow:var(--shadow-sm);flex-wrap:nowrap}
-.banner>span:first-child{flex:0 1 auto;min-width:0;overflow-wrap:anywhere}
-@media(max-width:380px){.banner{bottom:5.75rem;padding:.625rem .75rem}}
+/* Avisos: uno solo, arriba fijo en la pantalla, ancho según texto, 3 s.
+   No bloquea lo de atrás: solo sus botones reciben toques. */
+.pocima-notice{position:fixed;left:50%;top:calc(env(safe-area-inset-top) + .75rem);bottom:auto;transform:translateX(-50%);z-index:90;width:max-content;max-width:calc(100vw - 1.5rem);margin:0;box-shadow:var(--shadow-sm);flex-wrap:nowrap;justify-content:flex-start;pointer-events:none;border:1px solid rgba(0,0,0,.06)}
+.pocima-notice>span:first-child{flex:0 1 auto;min-width:0;overflow-wrap:anywhere;display:flex;align-items:center;gap:.375rem}
+.pocima-notice .actions{pointer-events:auto}
+@media(max-width:380px){.pocima-notice{padding:.625rem .75rem}}

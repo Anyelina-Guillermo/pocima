@@ -113,6 +113,10 @@ let queue = []; // [{table, id, clientRef, queuedAt}] pendientes de subir a Fire
 let notice = "";
 let noticeKind = "ok";
 let noticeTimer = null;
+let noticeQueue = [];
+let noticeActive = null;
+let syncNoticeWaiters = [];
+let noticeSeq = 0;
 let undoSnapshot = null;
 let tab = "inicio";
 let month = todayDO().slice(0, 7);
@@ -394,20 +398,136 @@ function doUndo() {
     }
   }
   saveLocal();
-  scheduleSync();
-  setNotice("Restaurado.");
+  announceChange({ count: Math.max(1, queue.length), unit: "cambio", done: "Restaurado.", doneKey: "restaurado" });
   render();
 }
-function setNotice(msg, kind = "ok") {
-  notice = msg;
-  noticeKind = kind;
+/* Avisos: UNA sola cola, arriba fija en la pantalla (viewport), ancho
+   según el texto y 3 segundos cada uno. Nunca dos a la vez ni uno
+   detrás de otro: el de sincronización y el de registro van en orden
+   por esta misma cola. El aviso vive fuera de #app para verse también
+   escribiendo en un formulario, sin re-renderizar ni tapar controles
+   (pointer-events solo en sus botones). */
+const NOTICE_MS = 3000;
+function renderNotice() {
+  let el = document.querySelector("#pocima-notice");
+  if (!noticeActive) { el?.remove(); return; }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "pocima-notice";
+    document.body.appendChild(el);
+  }
+  el.setAttribute("role", "status");
+  el.className = `banner pocima-notice ${noticeActive.kind}`;
+  const iconName = noticeActive.kind === "ok" ? "check" : noticeActive.kind === "warn" ? "clock" : "alert";
+  el.innerHTML = `<span>${icon(iconName, 18)} ${esc(noticeActive.msg)}</span>
+    <span class="actions">${noticeActive.undoSnapshot ? `<button type="button" data-action="undo">${icon("undo", 16)} Deshacer</button>` : ""}
+    ${noticeActive.retry ? `<button type="button" data-action="sync-now">Reintentar</button>` : ""}
+    <button type="button" aria-label="Quitar aviso" data-action="dismiss-notice">${icon("x", 16)}</button></span>`;
+}
+function pumpNotices() {
+  if (noticeActive || !noticeQueue.length) { renderNotice(); return; }
+  noticeActive = noticeQueue.shift();
+  notice = noticeActive.msg;
+  noticeKind = noticeActive.kind;
+  renderNotice();
   if (noticeTimer) clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => {
-    notice = "";
-    undoSnapshot = null;
-    noticeTimer = null;
-    render();
-  }, 4000);
+  noticeTimer = setTimeout(() => finishNotice(), NOTICE_MS);
+}
+function finishNotice({ keepUndo = false } = {}) {
+  if (!noticeActive) return;
+  if (noticeTimer) clearTimeout(noticeTimer);
+  noticeTimer = null;
+  if (!keepUndo && noticeActive.undoSnapshot && undoSnapshot === noticeActive.undoSnapshot) undoSnapshot = null;
+  noticeActive = null;
+  notice = "";
+  pumpNotices();
+}
+function setNotice(msg, kind = "ok", opts = {}) {
+  if (!msg) return null;
+  // Sin duplicados: mismo texto ya visible o en cola no se repite.
+  if (!opts.key && (noticeActive?.msg === msg || noticeQueue.some((n) => n.msg === msg))) return null;
+  if (opts.key) {
+    const queued = noticeQueue.find((n) => n.key === opts.key);
+    if (queued) { queued.msg = msg; queued.kind = kind; return queued; }
+    if (noticeActive?.key === opts.key) {
+      noticeActive.msg = msg; noticeActive.kind = kind; notice = msg; noticeKind = kind; renderNotice();
+      return noticeActive;
+    }
+  }
+  const item = { id: ++noticeSeq, msg, kind, key: opts.key || "",
+    undoSnapshot: opts.undo ? undoSnapshot : null, retry: Boolean(opts.retry) };
+  noticeQueue.push(item);
+  pumpNotices();
+  return item;
+}
+const pluralUnit = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`;
+/* Cambio ya guardado en el teléfono: primero "Sincronizando X …" y,
+   solo cuando la sincronización termina bien, el aviso de registro.
+   Varios registros del mismo tipo se agrupan (PDF de 16 = 2 avisos). */
+function announceChange({ count = 1, unit = "cambio", done, doneKey = "", kind = "ok", undo = false } = {}) {
+  const doneMsg = typeof done === "function" ? done : () => done || "Registrado.";
+  const key = doneKey || `${unit}:${doneMsg(count)}`;
+  let waiter = syncNoticeWaiters.find((w) => w.key === key);
+  if (waiter) {
+    waiter.count += count;
+    for (const op of queue) waiter.opIds.add(op.opId);
+    if (undo) waiter.undoSnapshot = undoSnapshot;
+  } else {
+    waiter = { id: ++noticeSeq, key, count, unit, doneMsg, kind,
+      undoSnapshot: undo ? undoSnapshot : null,
+      opIds: new Set(queue.map((q) => q.opId)), syncNoticeShown: false, pendingShown: false };
+    syncNoticeWaiters.push(waiter);
+  }
+  if (!FB.adapter) {
+    syncNoticeWaiters = syncNoticeWaiters.filter((w) => w !== waiter);
+    setNotice(doneMsg(waiter.count), kind, { undo: Boolean(waiter.undoSnapshot) });
+    return waiter;
+  }
+  if (!navigator.onLine && !FB.adapter.allowOfflineTest) {
+    if (!waiter.pendingShown) {
+      waiter.pendingShown = true;
+      setNotice(`${pluralUnit(waiter.count, unit)} guardado${waiter.count === 1 ? "" : "s"} · pendiente de sincronizar.`, "warn",
+        { key: `pending:${waiter.id}` });
+    } else {
+      setNotice(`${pluralUnit(waiter.count, unit)} guardado${waiter.count === 1 ? "" : "s"} · pendiente de sincronizar.`, "warn",
+        { key: `pending:${waiter.id}` });
+    }
+    return waiter;
+  }
+  waiter.syncNoticeShown = true;
+  setNotice(`Sincronizando ${pluralUnit(waiter.count, unit)}…`, "warn", { key: `sync:${waiter.id}` });
+  scheduleSync();
+  return waiter;
+}
+function settleSyncWaiters(status) {
+  if (!syncNoticeWaiters.length) return;
+  if (status === "error") {
+    const waiters = syncNoticeWaiters;
+    syncNoticeWaiters = [];
+    const byUnit = new Map();
+    for (const w of waiters) byUnit.set(w.unit, (byUnit.get(w.unit) || 0) + w.count);
+    const detail = [...byUnit].map(([unit, count]) => pluralUnit(count, unit)).join(", ");
+    const total = waiters.reduce((sum, w) => sum + w.count, 0);
+    setNotice(`Error de sincronización · ${detail} guardado${total === 1 ? "" : "s"} en el teléfono.`, "err", { retry: true });
+    return;
+  }
+  if (status === "offline") {
+    for (const w of syncNoticeWaiters) {
+      if (!w.pendingShown) {
+        w.pendingShown = true;
+        setNotice(`${pluralUnit(w.count, w.unit)} guardado${w.count === 1 ? "" : "s"} · pendiente de sincronizar.`, "warn",
+          { key: `pending:${w.id}` });
+      }
+    }
+    return;
+  }
+  const queuedIds = new Set(queue.map((q) => q.opId));
+  const ready = syncNoticeWaiters.filter((w) => !w.opIds.size || [...w.opIds].every((id) => !queuedIds.has(id)));
+  syncNoticeWaiters = syncNoticeWaiters.filter((w) => !ready.includes(w));
+  for (const w of ready) {
+    if (w.undoSnapshot) undoSnapshot = w.undoSnapshot;
+    setNotice(w.doneMsg(w.count), w.kind, { undo: Boolean(w.undoSnapshot) });
+  }
 }
 
 /* ---------- Cálculos (mismas reglas que la app de Muse) ---------- */
@@ -1619,6 +1739,7 @@ async function firebaseLogout() {
   rememberSession(null);
   sheetHtml = "";
   undoSnapshot = null;
+  noticeQueue = []; syncNoticeWaiters = []; finishNotice();
   tab = "inicio";
   setNotice("Sesión cerrada.");
   render();
@@ -1649,8 +1770,16 @@ async function syncNow() {
   if (!FB.adapter || FB.syncing) return { writes: 0 };
   if (!navigator.onLine && !FB.adapter.allowOfflineTest) {
     FB.error = "";
+    settleSyncWaiters("offline");
     renderSyncStatus();
     return { writes: 0 };
+  }
+  // Cambios que esperaban conexión: ahora sí va primero Sincronizando.
+  for (const w of syncNoticeWaiters) {
+    if (!w.syncNoticeShown) {
+      w.syncNoticeShown = true;
+      setNotice(`Sincronizando ${pluralUnit(w.count, w.unit)}…`, "warn", { key: `sync:${w.id}` });
+    }
   }
   FB.syncing = true;
   FB.error = "";
@@ -1737,17 +1866,15 @@ async function syncNow() {
       saveSyncCursor();
     }
     saveLocal();
-    const noticeReplaced = /Sincronizando/.test(notice);
-    if (noticeReplaced) setNotice(queue.length ? "Pendiente de sincronizar." : "Sincronizado.");
-    if (changedLocal || noticeReplaced) render();
+    settleSyncWaiters("ok");
+    if (changedLocal) render();
     else renderSyncStatus();
     return { writes };
   } catch (e) {
     FB.error = "Error de sincronización";
-    const noticeReplaced = /Sincronizando/.test(notice);
-    if (noticeReplaced) setNotice("Error de sincronización.", "err");
+    settleSyncWaiters("error");
     saveLocal();
-    if (noticeReplaced) render(); else renderSyncStatus();
+    renderSyncStatus();
     return { writes, error: e };
   } finally {
     FB.syncing = false;
@@ -1768,8 +1895,6 @@ function syncStateLabel() {
 function renderSyncStatus() {
   const el = $("#sync-status");
   if (el) el.innerHTML = syncStatusHtml();
-  const banner = $("#offline-banner");
-  if (banner) banner.outerHTML = offlineBannerHtml();
 }
 function syncStatusHtml() {
   const label = syncStateLabel();
@@ -1787,19 +1912,7 @@ function syncStatusHtml() {
     : "";
   return `<b>${label}</b>${detail ? ` · ${detail}` : ""}${retry}`;
 }
-function offlineBannerHtml() {
-  const show = FB.syncing || (FB.adapter && queue.length > 0) || FB.error;
-  if (!show) return '<div id="offline-banner"></div>';
-  const text = FB.error
-    ? "Error de sincronización · tus cambios están guardados en el teléfono"
-    : FB.syncing
-      ? `Sincronizando…${queue.length ? ` ${queue.length} cambio${queue.length === 1 ? "" : "s"}` : ""}`
-      : !navigator.onLine
-        ? `Pendiente · sin conexión · ${queue.length} cambio${queue.length === 1 ? "" : "s"} por subir`
-        : `Pendiente · ${queue.length} cambio${queue.length === 1 ? "" : "s"} por subir`;
-  return `<div id="offline-banner" role="status" class="banner ${FB.error ? "err" : "warn"}"><span>${icon("clock", 18)} ${esc(text)}</span>
-    ${FB.syncing ? "" : `<span class="actions"><button type="button" data-action="sync-now">Reintentar</button></span>`}</div>`;
-}
+function offlineBannerHtml() { return ""; }
 /* Gancho mínimo de integración/pruebas: permite conectar un adaptador
    (Firestore real o simulado local) sin tocar la lógica de sincronización. */
 window.PocimaSync = {
@@ -1814,6 +1927,8 @@ window.PocimaSync = {
     render();
   },
   syncNow,
+  announceChange,
+  notices: () => ({ active: noticeActive?.msg || "", queued: noticeQueue.map((n) => n.msg) }),
   label: () => syncStateLabel(),
   queue: () => [...queue],
   cursor: () => syncCursorMs,
@@ -3722,11 +3837,7 @@ function render() {
   }
   if (isLocked()) {
     sheetHtml = "";
-    $("#app").innerHTML = `<main>
-      ${notice ? `<div role="status" class="banner ${noticeKind}"><span>${icon(noticeKind === "ok" ? "check" : "alert", 18)} ${esc(notice)}</span>
-        <span class="actions"><button type="button" aria-label="Quitar aviso" data-action="dismiss-notice">${icon("x", 16)}</button></span></div>` : ""}
-      ${lockHtml()}
-    </main>`;
+    $("#app").innerHTML = `<main>${lockHtml()}</main>`;
     bindDynamic(null);
     return;
   }
@@ -3746,10 +3857,6 @@ function render() {
   $("#app").innerHTML = `
     <main>
       ${deferredInstall ? `<button type="button" class="install-btn" data-action="install">${icon("install", 22)} Instalar app</button>` : ""}
-      ${offlineBannerHtml()}
-      ${notice ? `<div role="status" class="banner ${noticeKind}"><span>${icon(noticeKind === "ok" ? "check" : "alert", 18)} ${esc(notice)}</span>
-        <span class="actions">${undoSnapshot ? `<button type="button" data-action="undo">${icon("undo", 16)} Deshacer</button>` : ""}
-        <button type="button" aria-label="Quitar aviso" data-action="dismiss-notice">${icon("x", 16)}</button></span></div>` : ""}
       ${body}
     </main>
     <nav class="tabs" aria-label="Secciones"><div class="inner">
@@ -4101,7 +4208,7 @@ function openMovementForm(preset = {}) {
     }
     try { localStorage.removeItem("pocima-borrador-movimiento"); } catch { /* nada */ }
     sheetHtml = "";
-    setNotice(p.id ? "Movimiento actualizado" : "Movimiento guardado");
+    announceChange({ count: 1, unit: "movimiento", doneKey: p.id ? "movimiento-actualizado" : "movimiento-registrado", done: (c) => c === 1 ? (p.id ? "1 movimiento actualizado." : "1 movimiento registrado.") : `${c} movimientos ${p.id ? "actualizados" : "registrados"}.` });
     render();
   });
 }
@@ -4263,7 +4370,7 @@ function openAccountForm(account) {
       });
     } catch (ex) { return err(ex.message); }
     sheetHtml = "";
-    setNotice("Cuenta guardada");
+    announceChange({ count: 1, unit: "cambio", done: "Cuenta guardada.", doneKey: "cuenta" });
     render();
   });
 }
@@ -4316,7 +4423,7 @@ function openCategoryForm(category) {
       saveRecurrent({ ...linkedIncome, amountCents: cents });
     }
     sheetHtml = "";
-    setNotice("Categoría guardada");
+    announceChange({ count: 1, unit: "cambio", done: "Categoría guardada.", doneKey: "categoria" });
     render();
   });
 }
@@ -4428,7 +4535,7 @@ function openRecurrentForm(recurrent) {
       });
     } catch (ex) { return err(ex.message); }
     sheetHtml = "";
-    setNotice("Recurrente guardado");
+    announceChange({ count: 1, unit: "cambio", done: "Recurrente guardado.", doneKey: "recurrente" });
     render();
   });
 }
@@ -4487,7 +4594,7 @@ function openDebtForm(debt) {
       currency: "DOP", note: String(fd.get("note") || "").trim(),
     });
     sheetHtml = "";
-    setNotice(status === "settled" ? "Préstamo saldado guardado" : "Préstamo guardado");
+    announceChange({ count: 1, unit: "cambio", done: status === "settled" ? "Préstamo saldado guardado." : "Préstamo guardado.", doneKey: "prestamo" });
     render();
   });
 }
@@ -4525,7 +4632,7 @@ function openGoalForm(goal) {
       note: String(fd.get("note") || "").trim(), color: g?.color ?? "#f6c6d8",
     });
     sheetHtml = "";
-    setNotice("Meta guardada");
+    announceChange({ count: 1, unit: "cambio", done: "Meta guardada.", doneKey: "meta" });
     render();
   });
 }
@@ -4888,9 +4995,10 @@ function bindDynamic(data) {
       const fd = new FormData(loginForm);
       try {
         await firebaseLogin(String(fd.get("email")).trim(), String(fd.get("password")), mode === "create");
-        setNotice(mode === "create"
-          ? (FB.syncing ? "Cuenta creada. Sincronizando…" : FB.error ? "Cuenta creada. Error de sincronización." : queue.length ? "Cuenta creada. Pendiente de sincronizar." : "Cuenta creada. Sincronizado.")
-          : (FB.syncing ? "Sesión iniciada. Sincronizando…" : FB.error ? "Sesión iniciada. Error de sincronización." : queue.length ? "Sesión iniciada. Pendiente de sincronizar." : "Sesión iniciada. Sincronizado."));
+        const sessionMsg = mode === "create" ? "Cuenta creada. Sincronizado." : "Sesión iniciada. Sincronizado.";
+        if (FB.error) setNotice(mode === "create" ? "Cuenta creada. Error de sincronización." : "Sesión iniciada. Error de sincronización.", "err", { retry: true });
+        else if (queue.length || FB.syncing) announceChange({ count: Math.max(1, queue.length), unit: "cambio", done: sessionMsg, doneKey: "sesion" });
+        else setNotice(sessionMsg);
       } catch (ex) {
         const msg = /auth\/invalid-credential|auth\/wrong-password|auth\/user-not-found/.test(ex.code || "")
           ? "Correo o contraseña incorrectos."
@@ -4932,7 +5040,7 @@ function bindDynamic(data) {
         $("#backup-confirm").addEventListener("click", () => {
           try {
             const res = importBackupText(text);
-            setNotice(`Respaldo importado: ${res.accounts} cuentas, ${res.movements} movimientos.`);
+            announceChange({ count: Math.max(1, queue.length), unit: "cambio", done: `Respaldo importado: ${res.accounts} cuentas, ${res.movements} movimientos.`, doneKey: "respaldo", undo: true });
             tab = "inicio";
           } catch (ex) {
             setNotice(ex.message, "err");
@@ -4967,8 +5075,8 @@ document.addEventListener("click", async (e) => {
     switch (action) {
       case "goto": tab = btn.dataset.tab; sheetHtml = ""; render(); break;
       case "month": month = shiftMonth(month, Number(btn.dataset.delta)); render(); break;
-      case "dismiss-notice": notice = ""; undoSnapshot = null; if (noticeTimer) clearTimeout(noticeTimer); noticeTimer = null; render(); break;
-      case "undo": doUndo(); break;
+      case "dismiss-notice": finishNotice(); break;
+      case "undo": finishNotice({ keepUndo: true }); doUndo(); break;
       case "close-sheet": hechizo = null; closeSheet(); break;
       case "install":
         if (deferredInstall) {
@@ -5020,7 +5128,8 @@ document.addEventListener("click", async (e) => {
       case "edit-recurrent": openRecurrentForm(data.recurrents.find((r) => r.id === Number(btn.dataset.id))); break;
       case "register-recurrent":
         registerRecurrent(Number(btn.dataset.id));
-        setNotice("Registrado.");
+        announceChange({ count: 1, unit: "movimiento", doneKey: "movimiento-registrado",
+          done: (c) => c === 1 ? "1 movimiento registrado." : `${c} movimientos registrados.` });
         render();
         break;
       case "new-debt": openDebtForm(null); break;
@@ -5029,7 +5138,7 @@ document.addEventListener("click", async (e) => {
       case "edit-goal": openGoalForm(data.goals.find((g) => g.id === Number(btn.dataset.id))); break;
       case "apply-cashback": {
         const total = applyCashback(btn.dataset.ids.split(",").map(Number));
-        setNotice(`Cashback acreditado: ${fmt(total)}`);
+        announceChange({ count: btn.dataset.ids.split(",").length, unit: "movimiento", done: `Cashback acreditado: ${fmt(total)}`, doneKey: "cashback" });
         render();
         break;
       }
@@ -5045,7 +5154,7 @@ document.addEventListener("click", async (e) => {
       case "delete-cancel": render(); break;
       case "delete-confirm":
         deleteRow(btn.dataset.table, Number(btn.dataset.id));
-        setNotice("Eliminado.");
+        announceChange({ count: 1, unit: "cambio", done: "Eliminado.", doneKey: "eliminado", undo: true });
         render();
         break;
       case "export-backup": {
@@ -5062,12 +5171,13 @@ document.addEventListener("click", async (e) => {
       case "import-backup-ask": $("#backup-file")?.click(); break;
       case "start-blank":
         startBlank();
-        setNotice("Listo. Crea tus cuentas en Cofres.");
+        announceChange({ count: Math.max(1, queue.length), unit: "cambio", done: "Listo. Crea tus cuentas en Cofres.", doneKey: "blank" });
         tab = "cuentas";
         render();
         break;
       case "claim-data": {
-        if (FB.user?.uid) { setLocalOwner(FB.user.uid); pendingClaimUid = ""; prepareMergeForUser(FB.user); render(); void syncNow(); }
+        if (FB.user?.uid) { setLocalOwner(FB.user.uid); pendingClaimUid = ""; prepareMergeForUser(FB.user); render();
+          if (queue.length) announceChange({ count: queue.length, unit: "cambio", done: "Sincronizado.", doneKey: "sesion" }); else void syncNow(); }
         break;
       }
       case "claim-blank": {
@@ -5076,12 +5186,18 @@ document.addEventListener("click", async (e) => {
           loadStash(FB.user.uid);
           setLocalOwner(FB.user.uid);
           pendingClaimUid = "";
-          saveLocal(); prepareMergeForUser(FB.user); render(); void syncNow();
+          saveLocal(); prepareMergeForUser(FB.user); render();
+          if (queue.length) announceChange({ count: queue.length, unit: "cambio", done: "Sincronizado.", doneKey: "sesion" }); else void syncNow();
         }
         break;
       }
       case "logout": await firebaseLogout(); break;
-      case "sync-now": await syncNow(); render(); break;
+      case "sync-now":
+        finishNotice();
+        if (syncNoticeWaiters.length) { void syncNow(); }
+        else if (queue.length) announceChange({ count: queue.length, unit: "cambio", done: "Sincronizado.", doneKey: "sesion" });
+        else { void syncNow(); setNotice("Sincronizado."); }
+        render(); break;
       case "open-hechizo": openHechizo(); break;
       case "to-top": window.scrollTo({ top: 0, behavior: "smooth" }); break;
       case "hz-pick-image": $("#hz-image")?.click(); break;
@@ -5131,7 +5247,7 @@ document.addEventListener("click", async (e) => {
           accountId: Number(hechizo.accountId), afi: hechizo.preview.afi, source: hechizo.sourceKind,
         });
         hechizo = null; sheetHtml = "";
-        setNotice(res.delta === 0 ? "AFI ya estaba actualizado ✓" : `AFI actualizado · ${fmt(res.balanceCents)}`);
+        announceChange({ count: 1, unit: "cambio", done: res.delta === 0 ? "AFI ya estaba actualizado ✓" : `AFI actualizado · ${fmt(res.balanceCents)}`, doneKey: "afi" });
         render(); break;
       }
       case "hz-add-row":
@@ -5160,7 +5276,8 @@ document.addEventListener("click", async (e) => {
         });
         hechizo = null;
         sheetHtml = "";
-        setNotice(`${res.inserted} nuevos · ${res.confirmed} confirmados · ${res.skipped} omitidos`);
+        announceChange({ count: Math.max(1, res.inserted + res.confirmed), unit: "movimiento", doneKey: "movimiento-registrado", undo: true,
+          done: (c) => `${c} movimiento${c === 1 ? "" : "s"} registrado${c === 1 ? "" : "s"}${res.skipped ? ` · ${res.skipped} omitido${res.skipped === 1 ? "" : "s"}` : ""}.` });
         render();
         break;
       }
