@@ -106,6 +106,9 @@ let month = todayDO().slice(0, 7);
 let sheetHtml = "";
 let libFilter = { query: "", type: "all", account: "all" };
 let deferredInstall = null;
+const foldState = (() => { try { return JSON.parse(localStorage.getItem("pocima-pliegues-v1") || "{}"); } catch { return {}; } })();
+const foldOpen = (key, def = true) => foldState[key] ?? def;
+const foldAttrs = (key, def = true) => `class="fold" data-fold="${key}" ${foldOpen(key, def) ? "open" : ""}`;
 
 function loadLocal() {
   try {
@@ -1365,18 +1368,56 @@ async function extractPdfText(file, password) {
   try { await pdf.destroy(); } catch { /* ya cerrado */ }
   return pages.join("\n");
 }
-async function extractImageText(file, onProgress) {
-  if (!window.Tesseract) {
-    await loadScript("https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js");
-  }
-  const result = await window.Tesseract.recognize(file, "spa+eng", {
+async function preprocessImageForOcr(file) {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(2.4, Math.max(1, 2200 / Math.max(bitmap.width, 1)));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close?.();
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      const v = Math.max(0, Math.min(255, (gray - 128) * 1.35 + 128));
+      d[i] = d[i + 1] = d[i + 2] = v;
+    }
+    ctx.putImageData(img, 0, 0);
+    return await new Promise((resolve) => canvas.toBlob((b) => resolve(b || file), "image/png"));
+  } catch { return file; }
+}
+async function ocrOnce(image, onProgress, label) {
+  const result = await window.Tesseract.recognize(image, "spa+eng", {
+    tessedit_pageseg_mode: "6",
+    preserve_interword_spaces: "1",
     logger: (m) => {
       if (onProgress && m.status === "recognizing text") {
-        onProgress(`Leyendo tu imagen… ${Math.round((m.progress || 0) * 100)}%`);
+        onProgress(`${label} ${Math.round((m.progress || 0) * 100)}%`);
       }
     },
   });
   return result.data.text || "";
+}
+async function extractImageText(file, onProgress) {
+  if (!window.Tesseract) {
+    await loadScript("https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js");
+  }
+  const prepared = await preprocessImageForOcr(file);
+  let text = await ocrOnce(prepared, onProgress, "Leyendo tu imagen…");
+  const afi = parseAfiStatement(text);
+  if (afi?.complete) return text;
+  // Segunda pasada con la imagen original: a veces la tabla se lee mejor
+  // sin contraste. Se conserva la lectura con más datos AFI útiles.
+  try {
+    const second = await ocrOnce(file, onProgress, "Releyendo la tabla…");
+    const afi2 = parseAfiStatement(second);
+    if ((afi2?.score || 0) > (afi?.score || 0) || second.length > text.length * 1.4) text = second;
+  } catch { /* queda la primera lectura */ }
+  return text;
 }
 
 const MONTHS_ES = { ene: 1, feb: 2, mar: 3, abr: 4, may: 5, jun: 6, jul: 7, ago: 8, sep: 9, set: 9, oct: 10, nov: 11, dic: 12 };
@@ -1385,6 +1426,131 @@ function parseAmountToken(tok) {
   if (!/\d/.test(clean)) return null;
   return Math.abs(toCents(clean));
 }
+
+/* AFI Universal: el estado es una tabla de saldos, no movimientos sueltos.
+   Se lee aparte para no convertir fecha/cuota en una fila Concepto 0.00. */
+function afiNumber(tok) {
+  let t = String(tok || "").trim().replace(/[Oo]/g, "0").replace(/[^0-9.,-]/g, "");
+  if (!/\d/.test(t)) return null;
+  if (t.includes(",") && t.includes(".")) {
+    t = t.lastIndexOf(",") > t.lastIndexOf(".") ? t.replace(/\./g, "").replace(",", ".") : t.replace(/,/g, "");
+  } else if (t.includes(",")) {
+    const parts = t.split(",");
+    t = parts.length === 2 && parts[1].length !== 3 ? t.replace(",", ".") : t.replace(/,/g, "");
+  } else if ((t.match(/\./g) || []).length > 1) {
+    const i = t.lastIndexOf(".");
+    t = t.slice(0, i).replace(/\./g, "") + t.slice(i);
+  }
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+}
+function afiNumbersIn(text) {
+  return [...String(text || "").matchAll(/-?\d[\d.,]*/g)]
+    .map((m) => ({ raw: m[0], value: afiNumber(m[0]), index: m.index }))
+    .filter((x) => x.value != null);
+}
+function afiDate(tok) {
+  const m = String(tok || "").match(/(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4})/);
+  if (!m) return "";
+  const d = `${m[3]}-${String(m[2]).padStart(2, "0")}-${String(m[1]).padStart(2, "0")}`;
+  return isValidDate(d) ? d : "";
+}
+function parseAfiStatement(text) {
+  const raw = String(text || "");
+  const flat = norm(raw);
+  const isAfi = /afi universal|universal liquidez|resumen saldos de la cuenta|valor cuota/.test(flat) &&
+    /saldo actual|aportes|rendimientos|cuotas/.test(flat);
+  if (!isAfi) return null;
+  const clean = raw.replace(/[|]/g, " ").replace(/\s+/g, " ");
+  const segment = (label, nextLabels) => {
+    const m = clean.match(new RegExp(label, "i"));
+    if (!m) return "";
+    let end = clean.length;
+    for (const n of nextLabels) {
+      const j = clean.slice(m.index + m[0].length).search(new RegExp(n, "i"));
+      if (j >= 0) end = Math.min(end, m.index + m[0].length + j);
+    }
+    return clean.slice(m.index + m[0].length, Math.min(end, m.index + m[0].length + 220));
+  };
+  const moneyAfter = (label, next) => {
+    const nums = afiNumbersIn(segment(label, next));
+    const money = nums.filter((n) => /\.\d{2}$|,\d{2}$/.test(n.raw));
+    return money.length ? Math.round(money[0].value * 100) : null;
+  };
+  const currentSeg = segment("saldo actual", ["fecha\\s*\\(d/m/a\\)", "descripcion transaccion", "rentabilidades"]);
+  const dateMatch = currentSeg.match(/\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{4}/);
+  const untilMatch = clean.match(/hasta\\s*:?\\s*(\\d{1,2}[\\/.\\-]\\d{1,2}[\\/.\\-]\\d{4})/i);
+  let date = afiDate(dateMatch?.[0]) || afiDate(untilMatch?.[1]);
+  const afterDate = dateMatch ? currentSeg.slice(dateMatch.index + dateMatch[0].length) : currentSeg;
+  const nums = afiNumbersIn(afterDate).filter((n) => n.value > 0);
+  // Orden de la tabla: valor cuota (4-6 decimales), cuotas, valor.
+  let quota = nums.find((n) => n.value > 100 && n.value < 100000 && /[.,]\d{4,6}$/.test(n.raw))?.value || 0;
+  let units = nums.find((n) => n.value > 0 && n.value < 1000 && /[.,]\d{4,6}$/.test(n.raw) && n.value !== quota)?.value || 0;
+  if (!quota && nums.length >= 3) quota = nums[0].value;
+  if (!units && nums.length >= 3) units = nums[1].value;
+  let balanceCents = null;
+  const moneyNums = nums.filter((n) => /[.,]\d{2}$/.test(n.raw));
+  if (moneyNums.length) {
+    const expected = quota > 0 && units > 0 ? quota * units : null;
+    const chosen = expected
+      ? moneyNums.reduce((best, n) => Math.abs(n.value - expected) < Math.abs(best.value - expected) ? n : best)
+      : moneyNums[0];
+    balanceCents = Math.round(chosen.value * 100);
+  }
+  if (balanceCents == null && quota > 0 && units > 0) balanceCents = Math.round(quota * units * 100);
+  let contributionsCents = moneyAfter("aportes", ["rescates", "rendimientos", "retenciones", "saldo actual"]);
+  let gainsCents = moneyAfter("rendimientos?", ["retenciones", "saldo actual"]);
+  let withholdingsCents = moneyAfter("retenciones", ["saldo actual", "fecha\\s*\\(d/m/a\\)"]);
+  // OCR de tabla: a veces la etiqueta queda DESPUÉS de sus números
+  // (p. ej. "31/12/2026 1,776.455487 1.132959 2,012.65 Saldo actual").
+  const triples = [...clean.matchAll(/(\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{4})\s+(-?\d[\d.,]*)\s+(-?\d[\d.,]*)\s+(-?\d[\d.,]*)/g)]
+    .map((m) => ({ date: afiDate(m[1]), quota: afiNumber(m[2]), units: afiNumber(m[3]),
+      balance: afiNumber(m[4]), index: m.index }))
+    .filter((t) => t.date && t.quota > 100 && t.units > 0 && t.units < 1000 && t.balance > 0 &&
+      Math.abs(t.quota * t.units - t.balance) <= Math.max(0.05, t.balance * 0.001));
+  if (triples.length) {
+    const saldoAt = clean.search(/saldo actual/i);
+    const best = triples.sort((a, b) =>
+      (Math.abs(a.index - saldoAt) - Math.abs(b.index - saldoAt)) || b.date.localeCompare(a.date))[0];
+    if (!date || best.date >= date || Math.abs(best.index - saldoAt) < 120) {
+      date = best.date; quota = best.quota; units = best.units;
+      balanceCents = Math.round(best.balance * 100);
+    }
+    if (!date) return { date: best.date, quotaValueMicro: Math.round(best.quota * 1e6),
+      unitsMicro: Math.round(best.units * 1e6), balanceCents,
+      contributionsCents, gainsCents, withholdingsCents, complete: true, score: 6 };
+  }
+  const moneyAround = (label) => {
+    const m = clean.match(new RegExp(label, "i")); if (!m) return null;
+    const before = afiNumbersIn(clean.slice(Math.max(0, m.index - 30), m.index))
+      .filter((n) => /[.,]\d{2}$/.test(n.raw));
+    if (before.length) return Math.round(before[before.length - 1].value * 100);
+    const after = afiNumbersIn(clean.slice(m.index + m[0].length, m.index + m[0].length + 60))
+      .filter((n) => /[.,]\d{2}$/.test(n.raw));
+    return after.length ? Math.round(after[0].value * 100) : null;
+  };
+  if (gainsCents == null || gainsCents === 0) gainsCents = moneyAround("rendimientos?");
+  if (contributionsCents == null) contributionsCents = moneyAround("aportes");
+  if (withholdingsCents != null && withholdingsCents === balanceCents) {
+    withholdingsCents = moneyAround("retenciones");
+  }
+  const score = [date, quota > 0, units > 0, balanceCents != null, contributionsCents != null, gainsCents != null]
+    .filter(Boolean).length;
+  return {
+    date, quotaValueMicro: Math.round(quota * 1e6), unitsMicro: Math.round(units * 1e6),
+    balanceCents, contributionsCents, gainsCents, withholdingsCents,
+    complete: Boolean(date && quota > 0 && units > 0 && balanceCents != null), score,
+  };
+}
+function coherentRow(row) {
+  if (row.direction === "credit" && row.type === "expense") row.type = "income";
+  if (row.direction === "debit" && row.type === "income") row.type = "expense";
+  if (row.type === "income") row.direction = "credit";
+  if (row.type === "expense" || row.type === "fee") row.direction = "debit";
+  if (!["transfer", "card_payment"].includes(row.type)) row.commissionCents = 0;
+  return row;
+}
+
 function parseStatementText(text, sourceKind) {
   const raw = String(text || "");
   const flat = norm(raw);
@@ -1394,6 +1560,17 @@ function parseStatementText(text, sourceKind) {
   const accountLast4 = last4Match ? last4Match[1] : "";
   const isCard = /(tarjeta de credito|credito disponible|limite de credito|pago minimo|fecha de corte)/.test(flat);
   const isFund = /afi|fondo/.test(flat);
+  const afi = parseAfiStatement(raw);
+  if (afi) {
+    return {
+      bank: "AFI Universal", accountLast4, currency: "DOP", documentKind: "statement",
+      statementKind: "account", periodStart: "", periodEnd: afi.date, cutDate: "", dueDate: "",
+      openingCents: null, closingCents: afi.balanceCents, minimumPaymentCents: null,
+      totalPaymentCents: null, availableCents: null,
+      fundUnitsMicro: afi.unitsMicro, quotaValueMicro: afi.quotaValueMicro,
+      accumulatedGainCents: afi.gainsCents || 0, reconcileClosing: false, rows: [], afi,
+    };
+  }
   const statementKind = isCard ? "credit_card" : "account";
   const currency = /(us\$|usd|dolares)/.test(flat) && !/(rd\$|dop|pesos)/.test(flat) ? "USD" : "DOP";
   const findMoney = (re) => {
@@ -1486,6 +1663,7 @@ function parseStatementText(text, sourceKind) {
       (r.type === "interest" && /(ganancia|rendimiento)/i.test(r.concept) &&
         (gainCents === r.amountCents || /acumulad/i.test(r.concept)));
   }
+  rows.forEach(coherentRow);
   const periodDates = rows.map((r) => r.date).sort();
   return {
     bank, accountLast4, currency,
@@ -1508,6 +1686,9 @@ function buildImportPreview(extracted, sourceKind) {
     data.accounts.find((a) => last4 && a.last4 === last4 && a.currency === extracted.currency &&
       (extracted.statementKind !== "credit_card" || a.kind === "credit")) ||
     data.accounts.find((a) => last4 && a.last4 === last4) || null;
+  if (!suggested && extracted.afi) {
+    suggested = data.accounts.find((a) => /afi/i.test(`${a.name} ${a.bank}`)) || null;
+  }
   if (!suggested && bankNorm && !last4) {
     const candidates = data.accounts.filter((a) => norm(a.bank) === bankNorm && a.currency === extracted.currency &&
       (extracted.statementKind === "credit_card" ? a.kind === "credit" : a.kind !== "credit"));
@@ -1572,8 +1753,38 @@ function buildImportPreview(extracted, sourceKind) {
     seen.add(key);
     return false;
   })) warnings.push("Hay filas repetidas: revisa.");
-  if (!rows.length) warnings.push(sourceKind === "pdf" ? "Sin movimientos en ese PDF." : "No leí movimientos. Llena a mano.");
+  if (!rows.length && !extracted.afi?.complete) warnings.push(extracted.afi
+    ? "Es AFI, pero no leí todos los datos. Completa los campos AFI."
+    : sourceKind === "pdf" ? "Sin movimientos en ese PDF." : "No leí movimientos. Llena a mano.");
   return { ...extracted, suggestedAccountId: suggested?.id ?? null, rows, warning: warnings.join(" ") };
+}
+
+
+function confirmAfiStatement({ accountId, afi, source }) {
+  const acc = tables.accounts.find((a) => a.id === accountId && !a._del);
+  if (!acc) throw new Error("Elige la cuenta AFI.");
+  if (!afi?.complete) throw new Error("Faltan fecha, cuota, cuotas o saldo AFI.");
+  const current = accountBalance(acc, visible("movements"));
+  const delta = afi.balanceCents - current;
+  const ref = `afi-statement:${afi.date}:${afi.quotaValueMicro}:${afi.unitsMicro}`;
+  let inserted = 0;
+  if (delta !== 0 && !visible("movements").some((m) => m.bankRef === ref)) {
+    const cat = visible("categories").find((c) => norm(c.name) === "intereses");
+    const row = {
+      id: nextId("movements"), date: afi.date, type: delta > 0 ? "interest" : "fee",
+      amountCents: Math.abs(delta), commissionCents: 0, accountId: acc.id, toAccountId: null,
+      categoryId: cat?.id ?? null, debtId: null, goalId: null, concept: "Rendimiento AFI",
+      note: "Estado AFI Universal", currency: acc.currency, source, confirmedBank: 1,
+      bankRef: ref, affectsBalance: 1, createdAt: new Date().toISOString(), _del: 0,
+    };
+    tables.movements.push(row); markChanged("movements", row); inserted = 1;
+  }
+  acc.unitsMicro = afi.unitsMicro;
+  acc.quotaValueMicro = afi.quotaValueMicro;
+  acc.quotaDate = afi.date;
+  markChanged("accounts", acc);
+  saveLocal();
+  return { inserted, delta, balanceCents: afi.balanceCents };
 }
 
 function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd, fundUnitsMicro, quotaValueMicro, source, reconcileClosing, rows }) {
@@ -1593,7 +1804,8 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
   };
   const family = (t) => (t === "cashback_pending" ? "cashback" : t === "fee" ? "expense" : t);
   for (const r of rows) {
-    if (!r.include) { skipped++; continue; }
+    coherentRow(r);
+    if (!r.include || !(r.amountCents > 0)) { skipped++; continue; }
     const existing = visible("movements");
     let match = r.matchMovementId
       ? existing.find((m) => m.id === r.matchMovementId && !claimed.has(m.id)) : null;
@@ -1788,9 +2000,9 @@ function movementListHtml(movs, data, emptyText) {
       if (m.commissionCents > 0) { hasFlow = true; return s - m.commissionCents; }
       return s;
     }, 0);
-    return `<div>
-      <div class="day-head"><span>${new Date(`${day}T12:00:00`).toLocaleDateString("es-DO", { weekday: "long", day: "numeric", month: "long" })}</span>
-      <span class="${net > 0 ? "green" : "red"}">${hasFlow && net !== 0 ? `${net > 0 ? "+" : "−"}${fmt(Math.abs(net))}` : ""}</span></div>
+    return `<details ${foldAttrs(`mov-${day}`)}>
+      <summary class="day-head fold-head"><span>${new Date(`${day}T12:00:00`).toLocaleDateString("es-DO", { weekday: "long", day: "numeric", month: "long" })}</span>
+      <span class="${net > 0 ? "green" : "red"}">${hasFlow && net !== 0 ? `${net > 0 ? "+" : "−"}${fmt(Math.abs(net))}` : ""}</span><span class="fold-arrow" aria-hidden="true">▾</span></summary>
       <div class="mov-list">${list.map((m) => {
         const sign = movementSign(m);
         const meta = [TYPE_LABEL[m.type], accName(m.accountId),
@@ -1807,7 +2019,7 @@ function movementListHtml(movs, data, emptyText) {
           ${deleteBtnHtml("movements", m.id, `Eliminar ${m.concept || "movimiento"}`)}
         </div>`;
       }).join("")}</div>
-    </div>`;
+    </details>`;
   }).join("")}</div>`;
 }
 function upcomingHtml(data) {
@@ -1842,8 +2054,8 @@ function upcomingHtml(data) {
     <p class="card-title" style="justify-content:space-between"><span>${icon("clock", 22)} Lo que viene</span>
       <span class="small dim" style="font-weight:500">hasta ${monthNameOnly(horizonMonth)}</span></p>
     ${items.length === 0 ? `<p class="small dim" style="margin-top:.5rem">Sin compromisos hasta ${monthNameOnly(horizonMonth)}.</p>` : ""}
-    ${groups.map(({ kind, list }) => `<div class="up-group">
-      <p class="up-head"><span>${RECURRENT_KIND_LABEL[kind]}</span><span>${fmt(list.reduce((s, r) => s + r.amountCents + r.commissionCents, 0))}</span></p>
+    ${groups.map(({ kind, list }) => `<details ${foldAttrs(`viene-${kind}`)}><div class="up-group">
+      <summary class="up-head fold-head"><span>${RECURRENT_KIND_LABEL[kind]}</span><span>${fmt(list.reduce((s, r) => s + r.amountCents + r.commissionCents, 0))}</span><span class="fold-arrow" aria-hidden="true">▾</span></summary>
       ${list.map((r) => {
         const src = r.accountId != null ? accById.get(r.accountId) : undefined;
         const dst = r.toAccountId != null ? accById.get(r.toAccountId) : undefined;
@@ -1859,7 +2071,7 @@ function upcomingHtml(data) {
           <span class="bold">${fmt(r.amountCents + r.commissionCents)}</span>
         </button>`;
       }).join("")}
-    </div>`).join("")}
+    </div></details>`).join("")}
     ${groups.some((g) => g.kind === "mover") ? `<p class="tiny dim" style="margin-top:.5rem">Mover entre tus cuentas no resta de Te queda.</p>` : ""}
     <button type="button" class="btn-soft" style="margin-top:.75rem" data-action="goto" data-tab="plan">${icon("map", 20)} Mapa</button>
   </div>`;
@@ -1975,6 +2187,7 @@ function cofresHtml(data) {
     <div class="row-between"><h2>${icon("chest", 26)} Cofres</h2>
       <button type="button" class="btn-gold" data-action="new-account">${icon("plus", 18)} Cuenta</button></div>
     ${syncBoxHtml()}
+    ${data.accounts.length > 6 ? `<details ${foldAttrs("cofres-cuentas")}><summary class="section-head fold-head"><h3>${icon("chest", 20)} Cuentas · ${data.accounts.length}</h3><span class="fold-arrow">▾</span></summary>` : ""}
     <div class="cards">
       ${data.accounts.map((a) => `<article class="card" style="background:${esc(a.color || "#f6c6d8")}">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:.5rem">
@@ -1998,6 +2211,7 @@ function cofresHtml(data) {
         <button type="button" class="chip" style="margin-top:.75rem" data-action="movement-for-account" data-id="${a.id}">${icon("plus", 16)} Movimiento</button>
       </article>`).join("")}
     </div>
+    ${data.accounts.length > 6 ? "</details>" : ""}
     ${backupBoxHtml()}
   </section>`;
 }
@@ -2109,16 +2323,15 @@ function mapaHtml(data) {
         <button type="button" class="btn-soft" aria-label="Mes siguiente" data-action="month" data-delta="1">${icon("chevR", 18)}</button>
       </div></div>
     <p class="bold" style="margin-bottom:1rem"><span style="text-transform:capitalize">${monthLabel(month)}</span> <span class="dim" style="font-weight:500">· ${monthTag}</span></p>
-    <div class="section-head" style="margin-top:0"><h3>${icon("income", 20)} Ingresos esperados</h3><span class="small dim">recibido / esperado</span></div>
+    <details ${foldAttrs("mapa-ingresos")}><summary class="section-head fold-head" style="margin-top:0"><h3>${icon("income", 20)} Ingresos esperados</h3><span class="small dim">recibido / esperado</span><span class="fold-arrow">▾</span></summary>
     <div class="grid-gap">${incomeCats.map(renderCategory).join("")}</div>
-    ${(totalExpected > 0 || totalReceived > 0) ? `<p class="total-line">Total ${fmt(totalReceived)} / ${fmt(totalExpected)}</p>` : ""}
-    <div class="section-head"><h3>${icon("tag", 20)} Presupuesto de gastos</h3>
-      <button type="button" class="btn-soft" data-action="new-category">${icon("plus", 16)} Categoría</button></div>
-    <p class="small dim" style="margin-bottom:.5rem">gastado / límite</p>
+    ${(totalExpected > 0 || totalReceived > 0) ? `<p class="total-line">Total ${fmt(totalReceived)} / ${fmt(totalExpected)}</p>` : ""}</details>
+    <details ${foldAttrs("mapa-presupuesto")}><summary class="section-head fold-head"><h3>${icon("tag", 20)} Presupuesto de gastos</h3><span class="small dim">gastado / límite</span><span class="fold-arrow">▾</span></summary>
+    <button type="button" class="btn-soft" data-action="new-category" style="margin-bottom:.5rem">${icon("plus", 16)} Categoría</button>
     <div class="grid-gap">${expenseCats.map(renderCategory).join("")}</div>
-    ${(totalLimit > 0 || totalSpent > 0) ? `<p class="total-line">Total ${fmt(totalSpent)} / ${fmt(totalLimit)}</p>` : ""}
-    <div class="section-head"><h3>${icon("recurrent", 20)} Recurrentes y compromisos</h3>
-      <button type="button" class="btn-soft" data-action="new-recurrent">${icon("plus", 16)} Recurrente</button></div>
+    ${(totalLimit > 0 || totalSpent > 0) ? `<p class="total-line">Total ${fmt(totalSpent)} / ${fmt(totalLimit)}</p>` : ""}</details>
+    <details ${foldAttrs("mapa-recurrentes")}><summary class="section-head fold-head"><h3>${icon("recurrent", 20)} Recurrentes y compromisos</h3><span class="fold-arrow">▾</span></summary>
+    <button type="button" class="btn-soft" data-action="new-recurrent" style="margin-bottom:.5rem">${icon("plus", 16)} Recurrente</button>
     <div class="grid-gap">
       ${data.recurrents.map((r) => {
         const src = data.accounts.find((a) => a.id === r.accountId);
@@ -2146,7 +2359,7 @@ function mapaHtml(data) {
           </button>
         </div>`;
       }).join("")}
-    </div>
+    </div></details>
   </section>`;
 }
 
@@ -2163,6 +2376,7 @@ function tesoroHtml(data) {
         <button type="button" class="btn-soft" data-action="new-debt">${icon("loan", 18)} Préstamo</button>
         <button type="button" class="btn-gold" data-action="new-goal">${icon("target", 18)} Meta</button>
       </div></div>
+    ${data.goals.length > 3 ? `<details ${foldAttrs("tesoro-metas")}><summary class="section-head fold-head"><h3>${icon("target", 20)} Metas · ${data.goals.length}</h3><span class="fold-arrow">▾</span></summary>` : ""}
     <div class="cards" style="margin-top:0">
       ${data.goals.map((g) => {
         const pct = g.targetCents > 0 ? Math.min(100, (g.currentComputedCents / g.targetCents) * 100) : 0;
@@ -2180,7 +2394,7 @@ function tesoroHtml(data) {
           <button type="button" class="chip" style="margin-top:.75rem" data-action="contribute-goal" data-id="${g.id}">${icon("plus", 16)} Aportar</button>
         </article>`;
       }).join("")}
-    </div>
+    </div>${data.goals.length > 3 ? "</details>" : ""}
     <h3 class="section-head" style="justify-content:flex-start">${icon("card", 20)} Tarjeta</h3>
     <div class="grid-gap">
       ${data.accounts.filter((a) => a.kind === "credit").map((a) => {
@@ -2201,7 +2415,7 @@ function tesoroHtml(data) {
         </article>`;
       }).join("")}
     </div>
-    <h3 class="section-head" style="justify-content:flex-start">${icon("loan", 20)} Préstamos</h3>
+    <details ${foldAttrs("tesoro-prestamos")}><summary class="section-head fold-head" style="justify-content:flex-start"><h3>${icon("loan", 20)} Préstamos</h3><span class="fold-arrow">▾</span></summary>
     ${data.debts.length ? `<p class="small bold">Deuda activa: ${fmt(data.summary.activeDebtCents)}</p>` : ""}
     ${data.debts.length === 0 ? `<p class="empty">Sin préstamos.</p>` : ""}
     <div class="grid-gap">
@@ -2221,7 +2435,7 @@ function tesoroHtml(data) {
         ${settled ? "" : `<button type="button" class="btn-gold btn-block" style="margin-top:.5rem" data-action="pay-debt" data-id="${d.id}">Registrar pago</button>`}
         ${settled ? "" : `<button type="button" class="btn-soft btn-block" style="margin-top:.5rem" data-action="pay-debt-historical" data-id="${d.id}">Abono histórico ya pagado</button>`}
       </div>`;}).join("")}
-    </div>
+    </div></details>
   </section>`;
 }
 
@@ -2268,6 +2482,7 @@ function render() {
       ${tabs.map(([key, label, ic]) => `<button type="button" aria-label="${label}" aria-current="${tab === key}" data-action="goto" data-tab="${key}">
         <span class="pill">${icon(ic, 24)}</span>${label}</button>`).join("")}
     </div></nav>
+    <button type="button" id="to-top" class="to-top" data-action="to-top" aria-label="Ir arriba">↑</button>
     ${sheetHtml}`;
   bindDynamic(data);
 }
@@ -2312,8 +2527,8 @@ function openMovementForm(preset = {}) {
       ${field("Tipo", `<select class="input" name="type" aria-label="Tipo de movimiento" id="mov-type">
         ${Object.entries(TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${type === k ? "selected" : ""}>${v}</option>`).join("")}</select>`)}
       <div class="cols2">
-        ${field("Monto (RD$)", `<input class="input" name="amount" aria-label="Monto" inputmode="decimal" placeholder="0.00" value="${esc(draft?.amount ?? (p.amountCents ? toInput(p.amountCents) : ""))}">`)}
-        ${field("Comisión", `<input class="input" name="commission" aria-label="Comisión" inputmode="decimal" placeholder="0.00" value="${esc(draft?.commission ?? (p.commissionCents ? toInput(p.commissionCents) : ""))}">`)}
+        ${field("Monto (RD$)", `<input class="input" name="amount" aria-label="Monto" inputmode="decimal" placeholder="Monto" value="${esc(draft?.amount ?? (p.amountCents ? toInput(p.amountCents) : ""))}">`)}
+        ${field("Comisión", `<input class="input" name="commission" aria-label="Comisión" inputmode="decimal" placeholder="Monto" value="${esc(draft?.commission ?? (p.commissionCents ? toInput(p.commissionCents) : ""))}">`)}
       </div>
       <div id="mov-commission-note"></div>
       <div id="mov-account-wrap">${field(type === "card_payment" ? "Sale de (tu cuenta)" : needsDest ? "Sale de" : "Cuenta",
@@ -2611,7 +2826,7 @@ function openCategoryForm(category) {
           <option value="expense" ${kind === "expense" ? "selected" : ""}>Gasto</option>
           <option value="income" ${kind === "income" ? "selected" : ""}>Ingreso</option></select>`)}
         ${field(kind === "income" ? "Esperado mensual" : "Límite mensual",
-          `<input class="input" name="budget" aria-label="${kind === "income" ? "Esperado mensual" : "Límite mensual"}" inputmode="decimal" placeholder="0.00" value="${budget}">`)}
+          `<input class="input" name="budget" aria-label="${kind === "income" ? "Esperado mensual" : "Límite mensual"}" inputmode="decimal" placeholder="Monto" value="${budget}">`)}
       </div>
       ${kind === "income" && linkedIncome ? `<p class="small dim">Sale del recurrente ${esc(linkedIncome.name)} · se cuenta una sola vez.</p>` : ""}
       ${kind === "expense" && linkedExtras.length ? `<p class="small dim">Base sin ${linkedExtras.map((r) => `${esc(r.name)} ${fmt(r.amountCents)}`).join(", ")}: se suma solo el mes que toca.</p>` : ""}
@@ -2848,7 +3063,8 @@ function renderHechizo() {
         ? field("Clave del PDF (no se guarda)", `<input class="input" type="password" id="hz-password" aria-label="Clave del PDF" autocomplete="off">`)
         : `<button type="button" class="bold" style="border:0;background:transparent;color:var(--petrol);text-decoration:underline;justify-self:start" data-action="hz-show-password">¿Tu PDF tiene clave?</button>`}
       ${h.error ? `<p role="alert" class="error-box">${esc(h.error)}</p>
-        <button type="button" class="btn-soft" data-action="hz-manual">Llenar a mano</button>` : ""}
+        <button type="button" class="btn-soft" data-action="hz-manual">Llenar a mano</button>
+        <button type="button" class="btn-soft" data-action="hz-manual-afi">AFI a mano</button>` : ""}
       <p class="tiny dim">El archivo se lee en tu teléfono y no se guarda. Revisas todo antes de guardar.</p>
     </div>`;
   } else {
@@ -2857,7 +3073,7 @@ function renderHechizo() {
     const currencyMismatch = h.rows.some((r) => r.include && selectedAccount && r.currency !== selectedAccount.currency);
     const includedCount = h.rows.filter((r) => r.include).length;
     const invalidIncluded = h.rows.some((r) => r.include &&
-      (r.amountCents <= 0 || !isValidDate(r.date) ||
+      (!String(r.concept || "").trim() || r.amountCents <= 0 || !isValidDate(r.date) ||
         (["transfer", "card_payment"].includes(r.type) && r.direction === "debit" &&
           r.toAccountId != null && r.toAccountId === Number(h.accountId))));
     const signedSum = h.rows.filter((r) => r.currency === p.currency)
@@ -2867,6 +3083,32 @@ function renderHechizo() {
     const balanceOk = p.openingCents == null || p.closingCents == null ||
       Math.abs(p.openingCents + signedSum - p.closingCents) <= 1;
     const docLabel = { statement: "Estado", receipt: "Recibo", transfer: "Transferencia", payment: "Pago", other: "Imagen" }[p.documentKind] || "Estado";
+    if (p.afi) {
+      const a = p.afi;
+      const delta = selectedAccount && a.balanceCents != null ? a.balanceCents - selectedAccount.balanceCents : null;
+      const quotaText = a.quotaValueMicro ? (a.quotaValueMicro / 1e6).toLocaleString("en-US", { minimumFractionDigits: 6, maximumFractionDigits: 6 }) : "";
+      const unitsText = a.unitsMicro ? (a.unitsMicro / 1e6).toFixed(6) : "";
+      inner = `<div class="form">
+        <p><b>AFI</b>${a.date ? ` · ${dateLabel(a.date)} ${a.date.slice(0, 4)}` : ""}${quotaText ? ` · cuota ${quotaText}` : ""}${unitsText ? ` · ${unitsText} cuotas` : ""}${a.balanceCents != null ? ` · ${fmt(a.balanceCents)}` : ""}</p>
+        ${delta != null && delta !== 0 ? `<p class="ok-box">Ganancia ${delta > 0 ? "+" : "−"}${fmt(Math.abs(delta))} desde ${fmt(selectedAccount.balanceCents)}</p>` : delta === 0 ? `<p class="ok-box">Ya actualizado ✓</p>` : ""}
+        ${p.warning ? `<p role="alert" class="warn-box">${esc(p.warning)}</p>` : ""}
+        ${field("Cuenta", `<select class="input" id="hz-account" aria-label="Cuenta AFI">
+          <option value="">Elige la cuenta…</option>
+          ${data.accounts.map((x) => `<option value="${x.id}" ${String(h.accountId) === String(x.id) ? "selected" : ""}>${esc(x.name)}${x.last4 ? ` ···${esc(x.last4)}` : ""} · ${x.currency === "USD" ? "US$" : "RD$"}</option>`).join("")}</select>`)}
+        <div class="grid2">
+          ${field("Fecha", `<input class="input" type="date" data-afi="date" value="${a.date || ""}">`)}
+          ${field("Valor cuota", `<input class="input" data-afi="quota" inputmode="decimal" placeholder="1,776.455487" value="${quotaText}">`)}
+          ${field("Cuotas", `<input class="input" data-afi="units" inputmode="decimal" placeholder="1.132959" value="${unitsText}">`)}
+          ${field("Saldo", `<input class="input" data-afi="balance" inputmode="decimal" placeholder="2,012.65" value="${a.balanceCents != null ? toInput(a.balanceCents) : ""}">`)}
+        </div>
+        <button type="button" class="btn-gold" data-action="hz-confirm-afi" ${!h.accountId || !a.complete ? "disabled" : ""}>Actualizar AFI</button>
+        ${h.error ? `<p role="alert" class="warn-box">${esc(h.error)}</p>` : ""}
+        <button type="button" class="btn-soft" data-action="hz-reset">Leer otro</button>
+      </div>`;
+      openSheet("Hechizo lector", "wand", inner);
+      bindHechizo();
+      return;
+    }
     inner = `<div class="form">
       <div class="small">
         <p><b>${esc(p.bank || docLabel)}</b>${p.bank && p.documentKind !== "statement" ? ` · ${docLabel}` : ""}${p.statementKind === "credit_card" ? " · Tarjeta de crédito" : ""}${p.accountLast4 ? ` ···${esc(p.accountLast4)}` : ""} · ${p.currency === "USD" ? "US$" : "RD$"}${p.periodStart ? ` · ${p.periodStart} a ${p.periodEnd}` : ""}</p>
@@ -2887,26 +3129,25 @@ function renderHechizo() {
           <div class="top">
             <input type="checkbox" data-hz="include" data-i="${i}" ${r.include ? "checked" : ""} aria-label="Incluir ${esc(r.concept || "movimiento")}">
             <span style="flex:1;min-width:0">
-              <input class="concept" data-hz="concept" data-i="${i}" aria-label="Concepto del movimiento" placeholder="Concepto" value="${esc(r.concept)}">
+              <label class="tiny dim">Concepto</label>
+              <input class="concept" data-hz="concept" data-i="${i}" aria-label="Concepto del movimiento" placeholder="Ej. compra, pago, aporte" value="${esc(r.concept)}">
               <span class="small dim" style="display:block">${r.direction === "credit" ? "entra" : "sale"} · ${TYPE_LABEL[r.type]}${r.matchLabel ? ` · ${esc(r.matchLabel)}` : ""}</span>
             </span>
-            <input class="amount" data-hz="amount" data-i="${i}" aria-label="Monto del movimiento" inputmode="decimal" placeholder="0.00" value="${r.amountCents ? toInput(r.amountCents) : ""}">
+            <span><label class="tiny dim">Monto</label>
+            <input class="amount" data-hz="amount" data-i="${i}" aria-label="Monto del movimiento" inputmode="decimal" placeholder="0.00" value="${r.amountCents ? toInput(r.amountCents) : ""}"></span>
             <button type="button" class="icon-btn soft" aria-label="Quitar fila" data-action="hz-remove-row" data-i="${i}">${icon("x", 14)}</button>
           </div>
           <div class="grid2">
             <input class="input" type="date" data-hz="date" data-i="${i}" aria-label="Fecha del movimiento" value="${r.date}">
-            <select class="input" data-hz="direction" data-i="${i}" aria-label="Entra o sale">
-              <option value="debit" ${r.direction === "debit" ? "selected" : ""}>Sale</option>
-              <option value="credit" ${r.direction === "credit" ? "selected" : ""}>Entra</option></select>
             <select class="input" data-hz="type" data-i="${i}" aria-label="Tipo del movimiento">
               ${Object.entries(TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${r.type === k ? "selected" : ""}>${v}</option>`).join("")}</select>
             <select class="input" data-hz="categoryId" data-i="${i}" aria-label="Categoría del movimiento">
               <option value="">Sin categoría</option>
-              ${data.categories.map((c) => `<option value="${c.id}" ${String(r.categoryId ?? "") === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>
-            <select class="input" data-hz="currency" data-i="${i}" aria-label="Moneda del movimiento">
+              ${data.categories.filter((c) => ["income", "interest", "cashback", "loan_received"].includes(r.type) ? c.kind === "income" : ["expense", "fee", "loan_payment"].includes(r.type) ? c.kind === "expense" : true).map((c) => `<option value="${c.id}" ${String(r.categoryId ?? "") === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>
+            ${!selectedAccount || r.currency !== selectedAccount.currency ? `<select class="input" data-hz="currency" data-i="${i}" aria-label="Moneda del movimiento">
               <option value="DOP" ${r.currency === "DOP" ? "selected" : ""}>RD$</option>
-              <option value="USD" ${r.currency === "USD" ? "selected" : ""}>US$</option></select>
-            <input class="input" data-hz="commission" data-i="${i}" aria-label="Comisión del movimiento" inputmode="decimal" placeholder="Comisión" value="${r.commissionCents ? toInput(r.commissionCents) : ""}">
+              <option value="USD" ${r.currency === "USD" ? "selected" : ""}>US$</option></select>` : ""}
+            ${["transfer", "card_payment"].includes(r.type) ? `<input class="input" data-hz="commission" data-i="${i}" aria-label="Comisión del movimiento" inputmode="decimal" placeholder="Comisión" value="${r.commissionCents ? toInput(r.commissionCents) : ""}">` : ""}
           </div>
           ${["transfer", "card_payment"].includes(r.type) && r.direction === "debit" ? `<div style="margin-top:.5rem">
             <select class="input" data-hz="toAccountId" data-i="${i}" aria-label="Cuenta destino">
@@ -2927,7 +3168,7 @@ function renderHechizo() {
         Guardar ${includedCount} movimiento${includedCount === 1 ? "" : "s"}</button>
       ${h.error ? `<p role="alert" class="warn-box">${esc(h.error)}</p>` : ""}
       ${!h.accountId ? `<p class="small dim">Elige la cuenta.</p>` : ""}
-      ${invalidIncluded ? `<p class="small dim">Revisa fecha, monto y destino.</p>` : ""}
+      ${invalidIncluded ? `<p class="small dim">${h.rows.some((r) => r.include && !String(r.concept || "").trim()) ? "Falta el concepto." : h.rows.some((r) => r.include && r.amountCents <= 0) ? "Falta el monto." : h.rows.some((r) => r.include && !isValidDate(r.date)) ? "Falta la fecha." : "Revisa el destino."}</p>` : ""}
       <button type="button" class="btn-soft" data-action="hz-reset">Leer otro</button>
     </div>`;
   }
@@ -3015,6 +3256,20 @@ function bindHechizo() {
   if (accountSel) accountSel.addEventListener("change", () => { h.accountId = accountSel.value; renderHechizo(); });
   const historyChk = $("#hz-history");
   if (historyChk) historyChk.addEventListener("change", () => { h.asHistory = historyChk.checked; renderHechizo(); });
+  document.querySelectorAll("[data-afi]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const a = h.preview?.afi; if (!a) return;
+      if (el.dataset.afi === "date") a.date = el.value;
+      else if (el.dataset.afi === "quota") a.quotaValueMicro = Math.round((afiNumber(el.value) || 0) * 1e6);
+      else if (el.dataset.afi === "units") a.unitsMicro = Math.round((afiNumber(el.value) || 0) * 1e6);
+      else if (el.dataset.afi === "balance") a.balanceCents = el.value.trim() ? toCents(el.value) : null;
+      a.complete = Boolean(a.date && a.quotaValueMicro > 0 && a.unitsMicro > 0 && a.balanceCents != null);
+      h.preview.periodEnd = a.date; h.preview.closingCents = a.balanceCents;
+      h.preview.fundUnitsMicro = a.unitsMicro; h.preview.quotaValueMicro = a.quotaValueMicro;
+      h.preview.warning = a.complete ? "" : "Completa fecha, cuota, cuotas y saldo AFI.";
+      renderHechizo();
+    });
+  });
   document.querySelectorAll("[data-hz]").forEach((el) => {
     el.addEventListener("change", () => {
       const i = Number(el.dataset.i);
@@ -3032,6 +3287,10 @@ function bindHechizo() {
       else if (key === "categoryId") row.categoryId = el.value ? Number(el.value) : null;
       else if (key === "toAccountId") row.toAccountId = el.value ? Number(el.value) : null;
       else if (key === "balance") row.balanceAfterCents = el.value.trim() ? toCents(el.value) : null;
+      coherentRow(row);
+      const cat = visible("categories").find((c) => c.id === row.categoryId);
+      if (cat && ((["income", "interest", "cashback"].includes(row.type) && cat.kind !== "income") ||
+        (["expense", "fee"].includes(row.type) && cat.kind !== "expense"))) row.categoryId = null;
       renderHechizo();
     });
   });
@@ -3039,6 +3298,14 @@ function bindHechizo() {
 
 /* ---------- Acciones globales ---------- */
 function bindDynamic(data) {
+  document.querySelectorAll("details[data-fold]").forEach((d) => {
+    d.addEventListener("toggle", () => {
+      foldState[d.dataset.fold] = d.open;
+      try { localStorage.setItem("pocima-pliegues-v1", JSON.stringify(foldState)); } catch { /* sin almacenamiento */ }
+    });
+  });
+  const toTop = $("#to-top");
+  if (toTop) toTop.classList.toggle("show", window.scrollY > 720);
   const loginForm = $("#login-form");
   if (loginForm) {
     loginForm.addEventListener("submit", async (e) => {
@@ -3226,6 +3493,7 @@ document.addEventListener("click", async (e) => {
       case "logout": await firebaseLogout(); break;
       case "sync-now": await syncNow(); render(); break;
       case "open-hechizo": openHechizo(); break;
+      case "to-top": window.scrollTo({ top: 0, behavior: "smooth" }); break;
       case "hz-pick-image": $("#hz-image")?.click(); break;
       case "hz-pick-camera": $("#hz-camera")?.click(); break;
       case "hz-pick-pdf": $("#hz-pdf")?.click(); break;
@@ -3251,6 +3519,30 @@ document.addEventListener("click", async (e) => {
         hechizo.error = "";
         renderHechizo();
         break;
+      }
+      case "hz-manual-afi": {
+        const afiAcc = data.accounts.find((a) => /afi/i.test(`${a.name} ${a.bank}`));
+        hechizo.preview = {
+          bank: "AFI Universal", accountLast4: afiAcc?.last4 || "", currency: "DOP",
+          documentKind: "statement", statementKind: "account", periodStart: "", periodEnd: "",
+          cutDate: "", dueDate: "", openingCents: null, closingCents: null,
+          minimumPaymentCents: null, totalPaymentCents: null, availableCents: null,
+          fundUnitsMicro: 0, quotaValueMicro: 0, accumulatedGainCents: 0,
+          reconcileClosing: false, rows: [], warning: "Completa fecha, cuota, cuotas y saldo AFI.",
+          suggestedAccountId: afiAcc?.id ?? null,
+          afi: { date: "", quotaValueMicro: 0, unitsMicro: 0, balanceCents: null,
+            contributionsCents: null, gainsCents: null, withholdingsCents: null, complete: false, score: 0 },
+        };
+        hechizo.rows = []; hechizo.accountId = afiAcc ? String(afiAcc.id) : "";
+        hechizo.asHistory = false; hechizo.error = ""; renderHechizo(); break;
+      }
+      case "hz-confirm-afi": {
+        const res = confirmAfiStatement({
+          accountId: Number(hechizo.accountId), afi: hechizo.preview.afi, source: hechizo.sourceKind,
+        });
+        hechizo = null; sheetHtml = "";
+        setNotice(res.delta === 0 ? "AFI ya estaba actualizado ✓" : `AFI actualizado · ${fmt(res.balanceCents)}`);
+        render(); break;
       }
       case "hz-add-row":
         hechizo.rows.push({
@@ -3290,6 +3582,10 @@ document.addEventListener("click", async (e) => {
 });
 
 /* ---------- Arranque ---------- */
+window.addEventListener("scroll", () => {
+  const b = document.querySelector("#to-top");
+  if (b) b.classList.toggle("show", window.scrollY > 720);
+}, { passive: true });
 loadLocal();
 void idbLoadQueue();
 const startParams = new URLSearchParams(window.location.search);

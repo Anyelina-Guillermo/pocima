@@ -391,3 +391,12 @@ table{display:block;max-width:100%;overflow-x:auto}
 .banner{flex-wrap:wrap}
 .banner>span:first-child{flex:1 1 12rem}
 @media(max-width:380px){.mini{padding:.625rem .25rem}.mini .lbl{font-size:12px}}
+
+/* Plegables + flecha arriba (patrón Mi Gestión Escolar) */
+.fold>summary{list-style:none;cursor:pointer}
+.fold>summary::-webkit-details-marker{display:none}
+.fold-head{align-items:center}
+.fold-arrow{margin-left:.35rem;transition:transform .2s;color:var(--dim);flex:none}
+.fold:not([open]) .fold-arrow{transform:rotate(-90deg)}
+.to-top{position:fixed;right:1rem;bottom:calc(5.5rem + env(safe-area-inset-bottom));z-index:45;width:2.75rem;height:2.75rem;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--petrol);font-size:1.25rem;font-weight:800;box-shadow:0 4px 16px rgba(0,0,0,.15);opacity:0;pointer-events:none;transform:translateY(.5rem);transition:opacity .2s,transform .2s}
+.to-top.show{opacity:1;pointer-events:auto;transform:none}
