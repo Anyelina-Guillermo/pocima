@@ -406,18 +406,23 @@ input::placeholder,textarea::placeholder{color:var(--dim);opacity:.45}
 
 /* Flecha subir: flotante fija, NUNCA reserva canal ni cambia el ancho
    del contenido al bajar (eso estrechaba las filas y deformaba el texto). */
-/* Fila de movimiento en teléfono: concepto flexible a todo el ancho útil,
-   monto ordenado debajo (no aplasta el texto), papelera accesible a la
-   derecha. Concepto hasta 2 líneas legible; completo al tocar/editar. */
+/* Fila de movimiento en teléfono, como antes: icono | concepto flexible
+   con "..." | monto a la derecha | papelera, todo en una fila. El monto
+   nunca baja ni aplasta: el concepto/subtítulo encogen con ellipsis y se
+   ven completos al tocar/editar. */
 @media(max-width:640px){
-  .mov{display:grid;grid-template-columns:1.5rem minmax(0,1fr) 2.25rem;
-    grid-template-areas:"ic main del" "ic amt del";align-items:start;column-gap:.5rem;row-gap:.1rem}
-  .mov>.icon{grid-area:ic;margin-top:.15rem}
+  .mov{display:grid;grid-template-columns:1.5rem minmax(0,1fr) auto 1.75rem;
+    grid-template-areas:"ic main amt del";align-items:center;column-gap:.375rem}
+  .mov>.icon{grid-area:ic}
   .mov .main{grid-area:main;min-width:0}
-  .mov .amt{grid-area:amt;text-align:left;white-space:nowrap;margin-top:.1rem}
+  .mov .amt{grid-area:amt;text-align:right;white-space:nowrap;font-size:.875rem}
   .mov .del-wrap{grid-area:del;justify-self:end}
   .mov .concept{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .mov .meta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+}
+@media(max-width:380px){
+  .mov{column-gap:.25rem;padding:.75rem .625rem}
+  .mov .amt{font-size:.875rem}
 }
 /* Tarjetas Cofres/Tesoro/Mapa: botones editar/papelera nunca fuera de
    pantalla; el nombre encoge y parte, los botones no se aplastan. */
