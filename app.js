@@ -21,6 +21,8 @@ const toCents = (v) => {
   return Math.round((parseFloat(t) || 0) * 100);
 };
 const toInput = (cents) => (cents / 100).toFixed(2);
+const moneyValue = (cents) => (cents ? toInput(cents) : "");
+const numValue = (n) => (n ? String(n) : "");
 const norm = (s) => String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
 function conceptSimilar(a, b) {
   const ta = new Set(norm(a).split(" ").filter((w) => w.length > 2));
@@ -300,16 +302,53 @@ function movementEffect(acc, m) {
 }
 const accountBalance = (acc, movs) => acc.openingCents + movs.reduce((s, m) => s + movementEffect(acc, m), 0);
 
+/* Comisión solo donde el banco la cobra; DGII solo interés bancario no-AFI. */
+function commissionApplies(type) {
+  return ["transfer", "card_payment", "loan_payment"].includes(type);
+}
+function isAfiAccount(a) {
+  return Boolean(a && /afi/i.test(`${a.name || ""} ${a.bank || ""}`));
+}
+function isBankInterestAccount(a) {
+  return Boolean(a && ["savings", "checking", "investment"].includes(a.kind) && !isAfiAccount(a));
+}
+function accountTaxBps(a) {
+  if (!isBankInterestAccount(a)) return 0;
+  return a.taxBps == null ? 1000 : a.taxBps;
+}
+function interestBreakdown(grossCents, taxBps) {
+  const taxCents = Math.round(grossCents * ((taxBps || 0) / 10000));
+  return { grossCents, taxCents, netCents: grossCents - taxCents };
+}
+function isThirdPartyTransfer(x) {
+  return Boolean(x && x.type === "transfer" && !x.toAccountId && !x.goalId);
+}
+/* Recurrente: si la comisión guardada era la automática del monto base,
+   escala con la ocurrencia; si era manual (distinta), se respeta fija. */
+function recurrentCommissionCents(r, amountCents = r.amountCents, src, dst) {
+  if (!commissionApplies(r.type)) return 0;
+  let sAcc = src, dAcc = dst;
+  if (src instanceof Map) { sAcc = src.get(r.accountId); dAcc = src.get(r.toAccountId); }
+  if (!sAcc) return r.commissionCents || 0;
+  if ((r.commissionCents || 0) !== suggestedCommission(r.type, r.amountCents, sAcc, dAcc)) {
+    return r.commissionCents || 0;
+  }
+  return suggestedCommission(r.type, amountCents, sAcc, dAcc);
+}
+function recurrentTotalCents(r, amountCents = r.amountCents, src, dst) {
+  return amountCents + recurrentCommissionCents(r, amountCents, src, dst);
+}
+
 /* Mover entre cuentas propias no resta líquido; solo su comisión. */
-function recurrentLiquidImpactCents(r, accountsById) {
+function recurrentLiquidImpactCents(r, accountsById, amountCents = r.amountCents) {
   if (!r.active || r.type === "income") return 0;
   const src = r.accountId != null ? accountsById.get(r.accountId) : undefined;
   const dst = r.toAccountId != null ? accountsById.get(r.toAccountId) : undefined;
   if ((src && src.currency !== "DOP") || (dst && dst.currency !== "DOP")) return 0;
   const isLiquid = (a) => a != null && (a.kind === "cash" || a.kind === "savings" || a.kind === "checking");
   let delta = 0;
-  if (isLiquid(src)) delta -= r.amountCents + r.commissionCents;
-  if ((r.type === "transfer" || r.type === "card_payment") && isLiquid(dst)) delta += r.amountCents;
+  if (isLiquid(src)) delta -= amountCents + recurrentCommissionCents(r, amountCents, src, dst);
+  if ((r.type === "transfer" || r.type === "card_payment") && isLiquid(dst)) delta += amountCents;
   return Math.max(0, -delta);
 }
 /* Primera ocurrencia dentro del mes visto, desde la próxima fecha.
@@ -342,6 +381,7 @@ function recurrentOccurrenceInMonth(r, monthStr) {
 function recurrentKind(r, data) {
   if (r.type === "income") return "entra";
   if (r.type === "transfer") {
+    if (isThirdPartyTransfer(r)) return "gasto";
     const dst = data.accounts.find((a) => a.id === r.toAccountId);
     if (r.goalId != null || dst?.kind === "investment") return "ahorro";
     if (dst?.kind === "credit") return "gasto";
@@ -356,13 +396,14 @@ const RECURRENT_KIND_LABEL = { gasto: "Gasto", ahorro: "Ahorro", mover: "Mover",
 function deriveState(monthStr) {
   const data = sortedVisible();
   const today = todayDO();
-  const dayOfMonth = monthStr === today.slice(0, 7) ? Number(today.slice(8, 10)) : 0;
+  const [estY = 2026, estM = 1] = monthStr.split("-").map(Number);
+  const daysInMonth = new Date(Date.UTC(estY, estM, 0)).getUTCDate();
   const balances = new Map(data.accounts.map((a) => [a.id, accountBalance(a, data.movements)]));
   const accounts = data.accounts.map((a) => {
     const bal = balances.get(a.id) ?? 0;
-    const gross = a.kind !== "credit" && a.rateBps > 0 && bal > 0
-      ? Math.round(bal * (a.rateBps / 10000) * (dayOfMonth / 365)) : 0;
-    const tax = Math.round(gross * ((a.taxBps || 0) / 10000));
+    const gross = isBankInterestAccount(a) && a.rateBps > 0 && bal > 0
+      ? Math.round(bal * (a.rateBps / 10000) * (daysInMonth / 365)) : 0;
+    const tax = Math.round(gross * (accountTaxBps(a) / 10000));
     const ceiling = a.adjustedLimitCents > 0 ? a.adjustedLimitCents : a.creditLimitCents;
     const cashbackAppliedCents = data.movements
       .filter((m) => m.accountId === a.id && m.type === "cashback" && m.affectsBalance)
@@ -388,8 +429,8 @@ function deriveState(monthStr) {
   for (const m of data.movements) {
     if (!m.date.startsWith(monthStr) || !m.affectsBalance || m.currency !== "DOP") continue;
     if (m.type === "income" || m.type === "interest") incomeCents += m.amountCents;
-    if (m.type === "expense" || m.type === "fee") expenseCents += m.amountCents;
-    expenseCents += m.commissionCents;
+    if (m.type === "expense" || m.type === "fee" || isThirdPartyTransfer(m)) expenseCents += m.amountCents;
+    expenseCents += commissionApplies(m.type) ? m.commissionCents : 0;
   }
   const currentMonth = today.slice(0, 7);
   const accountsById = new Map(data.accounts.map((a) => [a.id, a]));
@@ -402,7 +443,7 @@ function deriveState(monthStr) {
         if (r.type === "income") return [];
         const occ = recurrentOccurrenceInMonth(r, monthStr);
         if (!occ) return [];
-        const impact = recurrentLiquidImpactCents({ ...r, amountCents: occ.amountCents }, accountsById);
+        const impact = recurrentLiquidImpactCents(r, accountsById, occ.amountCents);
         return impact > 0 ? [{ r, impact }] : [];
       }) : [];
   const projectedIncome = monthStr > currentMonth
@@ -472,7 +513,7 @@ function deriveState(monthStr) {
    Banfondesa→BDI RD$70 fijo, mismo banco RD$0. Pagar la tarjeta = tercero.
    Nunca sale del efectivo si el origen es un banco. */
 function suggestedCommission(type, amountCents, src, dst) {
-  if (!src || src.kind === "cash" || amountCents <= 0) return 0;
+  if (!commissionApplies(type) || !src || src.kind === "cash" || amountCents <= 0) return 0;
   if (type === "card_payment") return Math.round(amountCents * 0.002);
   if (type !== "transfer" && type !== "loan_payment") return 0;
   const srcBank = detectBankName(`${src.bank} ${src.name}`) || norm(src.bank);
@@ -561,7 +602,10 @@ function saveMovement(args) {
     throw new Error("Origen y destino son la misma cuenta.");
   }
   if (values.type === "card_payment" && !values.toAccountId) throw new Error("Elige la tarjeta que pagas.");
-  if (values.type === "transfer" && !values.toAccountId && !values.goalId) throw new Error("Elige la cuenta destino.");
+  values.thirdParty = values.type === "transfer" && !values.toAccountId && !values.goalId && values.thirdParty ? 1 : 0;
+  if (values.type === "transfer" && !values.toAccountId && !values.goalId && !values.thirdParty) {
+    throw new Error("Elige la cuenta destino o Tercero.");
+  }
   if (["loan_received", "loan_payment"].includes(values.type) && !values.debtId) throw new Error("Elige el préstamo.");
   const accRows = visible("accounts");
   const srcAcc = accRows.find((a) => a.id === values.accountId);
@@ -569,10 +613,19 @@ function saveMovement(args) {
   if (srcAcc && dstAcc && srcAcc.currency !== dstAcc.currency) throw new Error("Cuentas en monedas distintas.");
   if (srcAcc) values.currency = srcAcc.currency;
   else if (dstAcc) values.currency = dstAcc.currency;
-  if (values.commissionCents == null || values.commissionCents < 0) {
+  if (!commissionApplies(values.type) || historicalLoan) values.commissionCents = 0;
+  else if (values.commissionCents == null || values.commissionCents < 0) {
     values.commissionCents = suggestedCommission(values.type, values.amountCents, srcAcc, dstAcc);
   }
-  if (values.type === "cashback_pending") values.commissionCents = 0;
+  if (values.type === "interest" && isBankInterestAccount(srcAcc) && values.interestGrossCents != null) {
+    values.interestGrossCents = Math.max(values.amountCents, values.interestGrossCents);
+    values.interestTaxCents = values.interestGrossCents - values.amountCents;
+    values.interestTaxBps = values.interestTaxBps ?? accountTaxBps(srcAcc);
+  } else if (values.type === "interest" || values.type === "cashback" || values.type === "cashback_pending") {
+    values.interestGrossCents = values.type === "interest" ? values.amountCents : 0;
+    values.interestTaxCents = 0;
+    values.interestTaxBps = 0;
+  }
   // Reintento/sincronización: mismo clientRef, no se duplica.
   if (!values.id && values.clientRef) {
     const dup = visible("movements").find((m) => m.bankRef === `client:${values.clientRef}`);
@@ -665,6 +718,9 @@ function saveAccount(args) {
   const { id, debtCents, cashbackCents, availableCents, currentBalanceCents, ...values } = args;
   const existing = id ? tables.accounts.find((a) => a.id === id && !a._del) : null;
   if (id && !existing) throw new Error("Esa cuenta ya no existe.");
+  if (!isBankInterestAccount(values)) values.taxBps = 0;
+  else if (values.taxBps == null) values.taxBps = 1000;
+  if (values.kind === "cash" || values.kind === "blocked") values.rateBps = 0;
   if (values.kind === "credit") {
     if (values.creditLimitCents > 0 && values.adjustedLimitCents > values.creditLimitCents) {
       throw new Error("Tu límite ajustado no puede pasar el límite real del banco.");
@@ -752,8 +808,12 @@ function saveRecurrent(args) {
   const values = { ...rest };
   if (values.accountId && values.accountId === values.toAccountId) throw new Error("Origen y destino son la misma cuenta.");
   if (values.type === "card_payment" && !values.toAccountId) throw new Error("Elige la tarjeta que pagas.");
-  if (values.type === "transfer" && !values.toAccountId && !values.goalId) throw new Error("Elige la cuenta destino.");
-  if (values.commissionCents == null || values.commissionCents < 0) {
+  values.thirdParty = values.type === "transfer" && !values.toAccountId && !values.goalId && values.thirdParty ? 1 : 0;
+  if (values.type === "transfer" && !values.toAccountId && !values.goalId && !values.thirdParty) {
+    throw new Error("Elige la cuenta destino o Tercero.");
+  }
+  if (!commissionApplies(values.type)) values.commissionCents = 0;
+  else if (values.commissionCents == null || values.commissionCents < 0) {
     const accRows = visible("accounts");
     values.commissionCents = suggestedCommission(values.type, values.amountCents,
       accRows.find((a) => a.id === values.accountId), accRows.find((a) => a.id === values.toAccountId));
@@ -782,7 +842,10 @@ function registerRecurrent(id, date = todayDO()) {
   const accRows = visible("accounts");
   const srcAcc = accRows.find((a) => a.id === r.accountId);
   const dstAcc = accRows.find((a) => a.id === r.toAccountId);
-  assertOriginCovers(r.type, r.amountCents, r.commissionCents, srcAcc, undefined);
+  const effectiveCommission = recurrentCommissionCents(r, r.amountCents, srcAcc, dstAcc);
+  const commissionWasAuto = commissionApplies(r.type) && Boolean(srcAcc) &&
+    (r.commissionCents || 0) === suggestedCommission(r.type, r.amountCents, srcAcc, dstAcc);
+  assertOriginCovers(r.type, r.amountCents, effectiveCommission, srcAcc, undefined);
   const monthsStep = r.everyDays >= 28 && r.everyDays <= 31 ? 1
     : r.everyDays >= 59 && r.everyDays <= 62 ? 2
     : r.everyDays >= 360 && r.everyDays <= 366 ? 12 : 0;
@@ -801,7 +864,8 @@ function registerRecurrent(id, date = todayDO()) {
   }
   const row = {
     id: nextId("movements"), date, type: r.type, amountCents: r.amountCents,
-    commissionCents: r.commissionCents, accountId: r.accountId, toAccountId: r.toAccountId,
+    commissionCents: effectiveCommission, accountId: r.accountId, toAccountId: r.toAccountId,
+    thirdParty: r.thirdParty ? 1 : 0,
     categoryId: r.categoryId, debtId: r.debtId, goalId: r.goalId, concept: r.name, note: "",
     currency: srcAcc?.currency ?? dstAcc?.currency ?? "DOP", source: "recurrent",
     confirmedBank: 0, bankRef: ref, affectsBalance: 1,
@@ -812,6 +876,10 @@ function registerRecurrent(id, date = todayDO()) {
   for (const acc of [srcAcc, dstAcc].filter(Boolean)) adjustFundUnits(acc.id, movementEffect(acc, row), row.type);
   r.nextDate = next;
   r.amountCents = r.amountCents + r.stepCents;
+  if (!commissionApplies(r.type)) r.commissionCents = 0;
+  else if (commissionWasAuto) {
+    r.commissionCents = suggestedCommission(r.type, r.amountCents, srcAcc, dstAcc);
+  }
   markChanged("recurrents", r);
   syncCashbackPending({ id: row.id, ...row });
   return row.id;
@@ -2142,9 +2210,14 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
     const enters = r.direction === "credit" && ["card_payment", "transfer"].includes(type);
     const row = {
       id: nextId("movements"), date: r.date, type, amountCents: r.amountCents,
-      commissionCents: r.commissionCents || 0,
+      commissionCents: commissionApplies(type) ? (r.commissionCents || 0) : 0,
       accountId: enters ? null : acc.id,
       toAccountId: enters ? acc.id : (["transfer", "card_payment"].includes(type) ? (r.toAccountId ?? null) : null),
+      thirdParty: type === "transfer" && !enters && !r.toAccountId ? 1 : 0,
+      interestGrossCents: type === "interest" && isBankInterestAccount(acc) && r.grossCents != null
+        ? r.grossCents : (type === "interest" ? r.amountCents : 0),
+      interestTaxCents: type === "interest" && isBankInterestAccount(acc) ? (r.withholdingCents || 0) : 0,
+      interestTaxBps: type === "interest" && isBankInterestAccount(acc) ? accountTaxBps(acc) : 0,
       categoryId: ["card_payment", "transfer"].includes(type) ? null : r.categoryId,
       debtId: null, goalId: null, concept: r.concept, note: "",
       currency: r.currency ?? currency, source, confirmedBank: 1,
@@ -2251,7 +2324,7 @@ function movementListHtml(movs, data, emptyText) {
     const net = list.reduce((s, m) => {
       if (!m.affectsBalance || m.currency !== "DOP") return s;
       if (["income", "interest", "loan_received", "cashback"].includes(m.type)) { hasFlow = true; return s + m.amountCents; }
-      if (["expense", "fee", "loan_payment"].includes(m.type)) { hasFlow = true; return s - m.amountCents - m.commissionCents; }
+      if (["expense", "fee", "loan_payment"].includes(m.type) || isThirdPartyTransfer(m)) { hasFlow = true; return s - m.amountCents - m.commissionCents; }
       if (m.commissionCents > 0) { hasFlow = true; return s - m.commissionCents; }
       return s;
     }, 0);
@@ -2261,7 +2334,7 @@ function movementListHtml(movs, data, emptyText) {
       <div class="mov-list">${list.map((m) => {
         const sign = movementSign(m);
         const meta = [TYPE_LABEL[m.type], accName(m.accountId),
-          accName(m.toAccountId) ? `→ ${accName(m.toAccountId)}` : "", catName(m.categoryId),
+          accName(m.toAccountId) ? `→ ${accName(m.toAccountId)}` : (isThirdPartyTransfer(m) ? "→ Tercero" : ""), catName(m.categoryId),
           m.commissionCents > 0 ? `comisión ${fmt(m.commissionCents, m.currency)}` : "",
           m.confirmedBank ? "banco ✓" : "",
           !m.affectsBalance && m.type !== "cashback_pending" ? "historial" : ""].filter(Boolean).join(" · ");
@@ -2288,7 +2361,8 @@ function upcomingHtml(data) {
   const insufficient = new Map();
   for (const r of items) {
     const src = r.accountId != null ? accById.get(r.accountId) : undefined;
-    const total = r.amountCents + r.commissionCents;
+    const dst0 = r.toAccountId != null ? accById.get(r.toAccountId) : undefined;
+    const total = recurrentTotalCents(r, r.amountCents, src, dst0);
     if (src && src.kind !== "credit" && r.type !== "income" && (projected.get(src.id) ?? 0) < total) {
       insufficient.set(r.id, `${shortAccountName(src.name)} no alcanza`);
     }
@@ -2310,20 +2384,21 @@ function upcomingHtml(data) {
       <span class="small dim" style="font-weight:500">hasta ${monthNameOnly(horizonMonth)}</span></p>
     ${items.length === 0 ? `<p class="small dim" style="margin-top:.5rem">Sin compromisos hasta ${monthNameOnly(horizonMonth)}.</p>` : ""}
     ${groups.map(({ kind, list }) => `<details ${foldAttrs(`viene-${kind}`)}><div class="up-group">
-      <summary class="up-head fold-head"><span>${RECURRENT_KIND_LABEL[kind]}</span><span>${fmt(list.reduce((s, r) => s + r.amountCents + r.commissionCents, 0))}</span><span class="fold-arrow" aria-hidden="true">▾</span></summary>
+      <summary class="up-head fold-head"><span>${RECURRENT_KIND_LABEL[kind]}</span><span>${fmt(list.reduce((s, r) => s + recurrentTotalCents(r, r.amountCents, accById), 0))}</span><span class="fold-arrow" aria-hidden="true">▾</span></summary>
       ${list.map((r) => {
         const src = r.accountId != null ? accById.get(r.accountId) : undefined;
         const dst = r.toAccountId != null ? accById.get(r.toAccountId) : undefined;
         const goal = r.goalId != null ? goalById.get(r.goalId) : undefined;
-        const route = [src?.name, dst?.name ?? (goal && kind === "ahorro" ? goal.name : "")].filter(Boolean).join(" → ");
+        const effCommission = recurrentCommissionCents(r, r.amountCents, src, dst);
+        const route = [src?.name, dst?.name ?? (goal && kind === "ahorro" ? goal.name : (isThirdPartyTransfer(r) ? "Tercero" : ""))].filter(Boolean).join(" → ");
         const warn = insufficient.get(r.id);
         return `<button type="button" class="up-item" data-action="goto" data-tab="plan" aria-label="Ver ${esc(r.name)} en el Mapa">
           <span style="display:flex;gap:.5rem;min-width:0">${icon("recurrent", 20)}<span style="min-width:0">
             <span class="name">${esc(r.name)}</span>
-            <span class="meta">${dateLabel(r.nextDate)}${r.nextDate < data.today ? " · vencido" : ""}${route ? ` · ${esc(route)}` : ""}${r.commissionCents > 0 ? ` · incluye ${fmt(r.commissionCents)} comisión` : ""}</span>
+            <span class="meta">${dateLabel(r.nextDate)}${r.nextDate < data.today ? " · vencido" : ""}${route ? ` · ${esc(route)}` : ""}${effCommission > 0 ? ` · incluye ${fmt(effCommission)} comisión` : ""}</span>
             ${warn ? `<span class="warn-text" style="display:block">${esc(warn)}</span>` : ""}
           </span></span>
-          <span class="bold">${fmt(r.amountCents + r.commissionCents)}</span>
+          <span class="bold">${fmt(r.amountCents + effCommission)}</span>
         </button>`;
       }).join("")}
     </div></details>`).join("")}
@@ -2416,8 +2491,8 @@ function syncBoxHtml() {
     ${FB.user ? `<button type="button" class="btn-soft" style="margin-top:.75rem" data-action="logout">Cerrar sesión</button>
       <button type="button" class="btn-soft" style="margin-top:.75rem" data-action="sync-now">Sincronizar ahora</button>`
     : `<form id="login-form" class="form" style="margin-top:.75rem">
-        <label class="field"><span>Correo</span><input class="input" type="email" name="email" autocomplete="email" required aria-label="Correo"></label>
-        <label class="field"><span>Contraseña</span><input class="input" type="password" name="password" autocomplete="current-password" required minlength="6" aria-label="Contraseña"></label>
+        <label class="field"><span>Correo</span><input class="input" type="email" name="email" autocomplete="email" required aria-label="Correo" placeholder="tu@correo.com"></label>
+        <label class="field"><span>Contraseña</span><input class="input" type="password" name="password" autocomplete="current-password" required minlength="6" aria-label="Contraseña" placeholder="••••••"></label>
         <div class="auth-actions">
           <button type="submit" class="btn-gold" data-mode="login">Entrar</button>
           <button type="submit" class="btn-soft" data-mode="create">Crear cuenta</button>
@@ -2507,7 +2582,7 @@ function mapaHtml(data) {
   for (const m of data.movements) {
     if (!m.date.startsWith(month) || m.categoryId == null || m.currency !== "DOP") continue;
     const isIn = ["income", "interest", "cashback"].includes(m.type);
-    const isOut = ["expense", "fee"].includes(m.type);
+    const isOut = ["expense", "fee"].includes(m.type) || isThirdPartyTransfer(m);
     if (!isIn && !isOut) continue;
     if (!m.affectsBalance) historyByCat.set(m.categoryId, (historyByCat.get(m.categoryId) ?? 0) + m.amountCents);
     else if (isIn) receivedByCat.set(m.categoryId, (receivedByCat.get(m.categoryId) ?? 0) + m.amountCents);
@@ -2536,7 +2611,11 @@ function mapaHtml(data) {
     const entry = extraByCat.get(r.categoryId) ?? { cents: 0, names: [], dueNames: [] };
     entry.names.push(r.name);
     const occ = recurrentOccurrenceInMonth(r, month);
-    if (occ) { entry.cents += occ.amountCents + r.commissionCents; entry.dueNames.push(r.name); }
+    if (occ) {
+      const accById = new Map(data.accounts.map((a) => [a.id, a]));
+      entry.cents += occ.amountCents + recurrentCommissionCents(r, occ.amountCents, accById);
+      entry.dueNames.push(r.name);
+    }
     extraByCat.set(r.categoryId, entry);
   }
   const incomeCats = data.categories.filter((c) => c.kind === "income");
@@ -2590,14 +2669,16 @@ function mapaHtml(data) {
     <div class="grid-gap">
       ${data.recurrents.map((r) => {
         const src = data.accounts.find((a) => a.id === r.accountId);
+        const dst = data.accounts.find((a) => a.id === r.toAccountId);
+        const effCommission = recurrentCommissionCents(r, r.amountCents, src, dst);
         const blocks = Boolean(src && src.kind !== "credit" &&
           ["transfer", "card_payment", "loan_payment"].includes(r.type) &&
-          src.balanceCents < r.amountCents + r.commissionCents);
+          src.balanceCents < r.amountCents + effCommission);
         return `<div class="cat">
           <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:.5rem">
             <div>
               <p class="bold">${icon("recurrent", 20)} ${esc(r.name)}${!r.active ? " (pausado)" : ""}</p>
-              <p class="small dim">${RECURRENT_KIND_LABEL[recurrentKind(r, data)]} · ${fmt(r.amountCents)}${r.commissionCents ? ` + ${fmt(r.commissionCents)} comisión` : ""}${accName(r.accountId) ? ` · ${esc(accName(r.accountId))}` : ""}${accName(r.toAccountId) ? ` → ${esc(accName(r.toAccountId))}` : ""}</p>
+              <p class="small dim">${RECURRENT_KIND_LABEL[recurrentKind(r, data)]} · ${fmt(r.amountCents)}${effCommission ? ` + ${fmt(effCommission)} comisión` : ""}${accName(r.accountId) ? ` · ${esc(accName(r.accountId))}` : ""}${accName(r.toAccountId) ? ` → ${esc(accName(r.toAccountId))}` : (isThirdPartyTransfer(r) ? " → Tercero" : "")}</p>
               <p class="small dim">${dateLabel(r.nextDate)} · cada ${r.everyDays} días${r.stepCents ? ` · +${fmt(r.stepCents)}` : ""}</p>
               ${blocks && src ? `<p class="small bold" style="color:#b91c1c">${esc(shortAccountName(src.name))} no alcanza · tiene ${fmt(src.balanceCents, src.currency)}</p>` : ""}
             </div>
@@ -2610,7 +2691,7 @@ function mapaHtml(data) {
             ${!r.active || r.amountCents <= 0 || blocks ? "disabled" : ""}>
             ${!r.active ? "Pausado" : r.amountCents <= 0 ? "Sin monto"
               : blocks && src ? `${esc(shortAccountName(src.name))} no alcanza`
-              : `Registrar ${fmt(r.amountCents + r.commissionCents)}`}
+              : `Registrar ${fmt(r.amountCents + effCommission)}`}
           </button>
         </div>`;
       }).join("")}
@@ -2773,6 +2854,22 @@ function openMovementForm(preset = {}) {
   })();
   const type = draft?.type || p.type || "expense";
   const needsDest = ["transfer", "card_payment"].includes(type);
+  const destInit = draft?.toAccountId ?? p.toAccountId ??
+    ((p.thirdParty || (p.id && type === "transfer" && !p.goalId)) ? "third" : "");
+  const srcInit = data.accounts.find((a) => a.id === Number(draft?.accountId ?? p.accountId));
+  const dstInit = data.accounts.find((a) => a.id === Number(destInit));
+  const amountInit = toCents(draft?.amount ?? (p.amountCents ? toInput(p.amountCents) : ""));
+  const commissionInit = draft?.commission != null && draft?.commission !== ""
+    ? toCents(draft.commission) : (p.commissionCents || 0);
+  const noteGross = /Bruto\s*([\d.,]+)[^=]*DGII\s*([\d.,]+)/i.exec(p.note || "");
+  const grossInitRaw = draft?.interestGross ?? (p.interestGrossCents
+    ? toInput(p.interestGrossCents) : (noteGross ? toInput(toCents(noteGross[1])) : ""));
+  const taxInitRaw = draft?.interestTax ?? (p.interestTaxCents
+    ? toInput(p.interestTaxCents) : (noteGross ? toInput(toCents(noteGross[2])) : ""));
+  const grossInit = toCents(grossInitRaw) ? grossInitRaw : "";
+  const taxInit = toCents(taxInitRaw) ? taxInitRaw : "";
+  const taxPctInit = draft?.interestTaxPct ??
+    numValue((p.interestTaxBps ?? accountTaxBps(srcInit)) / 100);
   const cats = data.categories.filter((c) =>
     ["income", "interest", "cashback", "cashback_pending"].includes(type) ? c.kind === "income" : c.kind === "expense");
   openSheet(p.id ? "Editar movimiento" : "Nuevo movimiento", movementIcon(type), `
@@ -2782,8 +2879,20 @@ function openMovementForm(preset = {}) {
       ${field("Tipo", `<select class="input" name="type" aria-label="Tipo de movimiento" id="mov-type">
         ${Object.entries(TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${type === k ? "selected" : ""}>${v}</option>`).join("")}</select>`)}
       <div class="cols2">
-        ${field("Monto (RD$)", `<input class="input" name="amount" aria-label="Monto" inputmode="decimal" placeholder="Monto" value="${esc(draft?.amount ?? (p.amountCents ? toInput(p.amountCents) : ""))}">`)}
-        ${field("Comisión", `<input class="input" name="commission" aria-label="Comisión" inputmode="decimal" placeholder="Monto" value="${esc(draft?.commission ?? (p.commissionCents ? toInput(p.commissionCents) : ""))}">`)}
+        <div id="mov-amount-wrap">${field("Monto (RD$)", `<input class="input" name="amount" aria-label="Monto" inputmode="decimal" placeholder="0.00" value="${esc(amountInit ? (draft?.amount ?? toInput(p.amountCents)) : "")}">`)}</div>
+        <div id="mov-commission-wrap" class="${commissionApplies(type) ? "" : "hidden"}">
+        ${field("Comisión", `<input class="input" name="commission" aria-label="Comisión" inputmode="decimal" placeholder="0.00" value="${esc(commissionInit ? (draft?.commission ?? toInput(p.commissionCents)) : "")}">`)}
+        </div>
+      </div>
+      <div id="mov-interest-wrap" class="${type === "interest" && isBankInterestAccount(srcInit) ? "" : "hidden"}">
+        <div class="cols2">
+          ${field("Interés bruto", `<input class="input" name="interestGross" aria-label="Interés bruto" inputmode="decimal" placeholder="0.00" value="${esc(grossInit)}">`)}
+          ${field("DGII %", `<input class="input" name="interestTaxPct" aria-label="Retención DGII porcentaje" inputmode="decimal" placeholder="${srcInit && !accountTaxBps(srcInit) ? "0" : "10"}" value="${esc(taxPctInit)}">`)}
+        </div>
+        <div class="cols2">
+          ${field("Retención DGII", `<input class="input" name="interestTax" aria-label="Retención DGII" inputmode="decimal" placeholder="0.00" value="${esc(taxInit)}">`)}
+          <div id="mov-interest-note"></div>
+        </div>
       </div>
       <div id="mov-commission-note"></div>
       <div id="mov-account-wrap">${field(type === "card_payment" ? "Sale de (tu cuenta)" : needsDest ? "Sale de" : "Cuenta",
@@ -2792,7 +2901,9 @@ function openMovementForm(preset = {}) {
       <div id="mov-dest-wrap" class="${needsDest ? "" : "hidden"}">
         ${field(type === "card_payment" ? "Tarjeta que pagas" : "Entra a",
           `<select class="input" name="toAccountId" aria-label="Cuenta destino" id="mov-to">
-            <option value="">${p.goalId ? "Meta (sin cuenta)" : "Elige…"}</option>${accountOptions(data, draft?.toAccountId ?? p.toAccountId, false)}</select>`)}
+            <option value="">${p.goalId ? "Meta (sin cuenta)" : "Elige…"}</option>
+            ${p.goalId ? "" : `<option value="third" ${String(destInit) === "third" ? "selected" : ""}>Tercero</option>`}
+            ${accountOptions(data, destInit, false)}</select>`)}
       </div>
       <div id="mov-debt-wrap" class="${["loan_received", "loan_payment"].includes(type) ? "" : "hidden"}">
         ${field("Préstamo/deuda", `<select class="input" name="debtId" aria-label="Préstamo">
@@ -2810,32 +2921,98 @@ function openMovementForm(preset = {}) {
         ${cats.map((c) => `<option value="${c.id}" ${String(draft?.categoryId ?? p.categoryId ?? "") === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>`)}
       <div class="cols2">
         ${field("Fecha", `<input class="input" type="date" name="date" aria-label="Fecha" value="${esc(draft?.date ?? p.date ?? data.today)}">`)}
-        ${field("Concepto", `<input class="input" name="concept" aria-label="Concepto" maxlength="160" placeholder="Ej. compra Temu" value="${esc(draft?.concept ?? p.concept ?? "")}">`)}
+        ${field("Concepto", `<input class="input" name="concept" aria-label="Concepto" maxlength="160" placeholder="${esc(p.id ? "Ej. compra Temu" : (p.concept || "Ej. compra Temu"))}" value="${esc(draft?.concept ?? (p.id ? p.concept ?? "" : ""))}">`)}
       </div>
-      ${field("Nota (opcional)", `<input class="input" name="note" aria-label="Nota" maxlength="300" value="${esc(draft?.note ?? p.note ?? "")}">`)}
+      ${field("Nota (opcional)", `<input class="input" name="note" aria-label="Nota" maxlength="300" placeholder="Opcional" value="${esc(draft?.note ?? p.note ?? "")}">`)}
       <p id="mov-error" role="alert" class="small bold red hidden"></p>
       <button type="submit" class="btn-gold">Guardar</button>
     </form>`);
   const form = $("#movement-form");
-  let commissionTouched = Boolean(p.id || p.commissionCents || draft?.commission);
-  const updateCommission = () => {
+  let commissionTouched = draft?._commissionTouched != null
+    ? Boolean(draft._commissionTouched)
+    : (p.id || draft?.commission || p.commissionCents != null
+      ? commissionInit !== suggestedCommission(type, amountInit, srcInit, dstInit)
+      : false);
+  let lastType = type;
+  let lastAccountId = String(draft?.accountId ?? p.accountId ?? "");
+  const syncInterest = (changed, t, src) => {
+    const bankInterest = t === "interest" && isBankInterestAccount(src);
+    $("#mov-interest-wrap").classList.toggle("hidden", !bankInterest);
+    const label = $("#mov-amount-wrap .field > span");
+    if (label) label.textContent = bankInterest ? "Neto acreditado (RD$)" : "Monto (RD$)";
+    if (!bankInterest) {
+      $("#mov-interest-note").innerHTML = "";
+      return;
+    }
+    const grossEl = form.elements.interestGross;
+    const pctEl = form.elements.interestTaxPct;
+    const taxEl = form.elements.interestTax;
+    const amountEl = form.elements.amount;
+    if (changed === "accountId" || (changed === "type" && lastType !== "interest")) {
+      pctEl.value = numValue(accountTaxBps(src) / 100);
+      pctEl.placeholder = accountTaxBps(src) ? "10" : "0";
+    }
+    const taxBps = Math.round((parseFloat(pctEl.value) || 0) * 100);
+    const gross = toCents(grossEl.value);
+    const tax = toCents(taxEl.value);
+    const net = toCents(amountEl.value);
+    const fromGross = () => {
+      const b = interestBreakdown(gross, taxBps);
+      taxEl.value = moneyValue(b.taxCents);
+      amountEl.value = moneyValue(b.netCents);
+    };
+    const fromNet = () => {
+      if (net <= 0) return;
+      const g = taxBps >= 10000 ? net : Math.round(net / (1 - taxBps / 10000));
+      grossEl.value = moneyValue(g);
+      taxEl.value = moneyValue(g - net);
+    };
+    if (changed === "interestGross" || changed === "interestTaxPct") {
+      if (gross > 0) fromGross(); else fromNet();
+    } else if (changed === "interestTax") {
+      if (gross > 0) {
+        amountEl.value = moneyValue(Math.max(0, gross - tax));
+        pctEl.value = numValue(Number(((tax / gross) * 100).toFixed(2)));
+      }
+    } else if (changed === "amount") {
+      if (gross > 0 && gross >= net) {
+        taxEl.value = moneyValue(gross - net);
+        pctEl.value = numValue(Number(((gross - net) / gross * 100).toFixed(2)));
+      } else fromNet();
+    } else if (changed === "accountId" || changed === "type") {
+      if (gross > 0) fromGross(); else fromNet();
+    } else if (gross > 0 && gross - tax !== net) {
+      fromGross();
+    } else if (!gross && net > 0 && tax > 0) {
+      grossEl.value = moneyValue(net + tax);
+    }
+    const g2 = toCents(grossEl.value), t2 = toCents(taxEl.value), n2 = toCents(amountEl.value);
+    $("#mov-interest-note").innerHTML = g2 > 0
+      ? `<p class="note-box">Bruto ${fmt(g2)} − DGII ${fmt(t2)} = <b>${fmt(n2)}</b></p>` : "";
+  };
+  const updateCommission = (changed) => {
     const fd = new FormData(form);
     const t = fd.get("type");
-    const amountCents = toCents(fd.get("amount"));
     const src = data.accounts.find((a) => a.id === Number(fd.get("accountId")));
-    const dst = data.accounts.find((a) => a.id === Number(fd.get("toAccountId")));
-    if (!commissionTouched && !p.id) {
+    const destRaw = fd.get("toAccountId");
+    const isThird = t === "transfer" && destRaw === "third" && !p.goalId;
+    const dst = data.accounts.find((a) => a.id === Number(destRaw));
+    syncInterest(changed, t, src);
+    const amountCents = toCents(form.elements.amount.value);
+    const hist = ["loan_received", "loan_payment"].includes(t) && form.elements.historical?.checked;
+    const applies = commissionApplies(t) && !hist;
+    $("#mov-commission-wrap").classList.toggle("hidden", !applies);
+    if (applies && !commissionTouched) {
       const suggested = suggestedCommission(t, amountCents, src, dst);
       form.elements.commission.value = suggested > 0 ? toInput(suggested) : "";
     }
-    const commissionCents = toCents(form.elements.commission.value);
+    const commissionCents = applies ? toCents(form.elements.commission.value) : 0;
     const totalOut = amountCents + commissionCents;
     let html = "";
-    if (commissionCents > 0) {
-      html += `<p class="note-box">Salen <b>${fmt(totalOut)}</b>${src ? ` de ${esc(src.name)}` : ""} (${fmt(amountCents)} + ${fmt(commissionCents)} comisión)${dst && ["transfer", "card_payment"].includes(t) ? ` · entra ${fmt(amountCents)} a ${esc(dst.name)}` : ""}</p>`;
+    if (applies && amountCents > 0 && (commissionCents > 0 || isThird)) {
+      html += `<p class="note-box">Salen <b>${fmt(totalOut)}</b>${src ? ` de ${esc(src.name)}` : ""} (${fmt(amountCents)} + ${fmt(commissionCents)} comisión)${dst && ["transfer", "card_payment"].includes(t) ? ` · entra ${fmt(amountCents)} a ${esc(dst.name)}` : isThird ? ` · entra ${fmt(amountCents)} a Tercero` : ""}</p>`;
     }
-    // La comisión sale del origen: si no alcanza, aviso y no se guarda.
-    if (src && src.kind !== "credit" && ["transfer", "card_payment", "loan_payment"].includes(t) && amountCents > 0) {
+    if (src && src.kind !== "credit" && applies && amountCents > 0) {
       let available = src.balanceCents;
       if (p.id && p.accountId === src.id && p.amountCents != null && p.type) {
         available -= movementEffect(src, p);
@@ -2845,25 +3022,30 @@ function openMovementForm(preset = {}) {
         html += `<p role="alert" class="error-box">${esc(shortAccountName(src.name))} no alcanza · tiene ${fmt(available, src.currency)} · salen ${fmt(totalOut, src.currency)}</p>`;
       }
     }
+    if (t === "interest" && src && !isBankInterestAccount(src)) {
+      html += `<p class="note-box">Sin DGII.</p>`;
+    }
     $("#mov-commission-note").innerHTML = html;
     $("#mov-dest-wrap").classList.toggle("hidden", !["transfer", "card_payment"].includes(t));
     $("#mov-debt-wrap").classList.toggle("hidden", !["loan_received", "loan_payment"].includes(t));
-    const hist = ["loan_received", "loan_payment"].includes(t) && form.elements.historical?.checked;
     $("#mov-historical-wrap")?.classList.toggle("hidden", !["loan_received", "loan_payment"].includes(t));
     $("#mov-account-wrap")?.classList.toggle("hidden", Boolean(hist));
-    if (hist) { form.elements.commission.value = ""; $("#mov-commission-note").innerHTML = `<p class="note-box">Histórico: no sale de ninguna cuenta de hoy.</p>`; }
+    if (hist) $("#mov-commission-note").innerHTML = `<p class="note-box">Histórico: no sale de ninguna cuenta de hoy.</p>`;
+    lastType = t;
+    lastAccountId = String(fd.get("accountId") ?? "");
   };
   form.addEventListener("input", (e) => {
     if (e.target.name === "commission") commissionTouched = true;
+    updateCommission(e.target.name);
     if (!p.id) {
       const fd = new FormData(form);
       try {
         if (fd.get("amount") || fd.get("concept")) {
-          localStorage.setItem("pocima-borrador-movimiento", JSON.stringify(Object.fromEntries(fd.entries())));
+          localStorage.setItem("pocima-borrador-movimiento",
+            JSON.stringify({ ...Object.fromEntries(fd.entries()), _commissionTouched: commissionTouched ? 1 : 0 }));
         } else localStorage.removeItem("pocima-borrador-movimiento");
       } catch { /* sin almacenamiento: el formulario sigue */ }
     }
-    updateCommission();
   });
   updateCommission();
   form.addEventListener("submit", (e) => {
@@ -2872,8 +3054,10 @@ function openMovementForm(preset = {}) {
     const typeVal = fd.get("type");
     const amountCents = toCents(fd.get("amount"));
     const accountId = fd.get("accountId") ? Number(fd.get("accountId")) : null;
-    const toAccountId = ["transfer", "card_payment"].includes(typeVal) && fd.get("toAccountId")
-      ? Number(fd.get("toAccountId")) : null;
+    const destRaw = fd.get("toAccountId");
+    const isThird = typeVal === "transfer" && destRaw === "third" && !p.goalId;
+    const toAccountId = ["transfer", "card_payment"].includes(typeVal) && destRaw && destRaw !== "third"
+      ? Number(destRaw) : null;
     const err = (msg) => {
       const el = $("#mov-error");
       el.textContent = msg;
@@ -2882,23 +3066,41 @@ function openMovementForm(preset = {}) {
     if (amountCents <= 0) return err("Pon un monto mayor que cero.");
     const historical = ["loan_received", "loan_payment"].includes(typeVal) && Boolean(fd.get("historical"));
     if (!historical && !accountId) return err(typeVal === "card_payment" ? "Elige de qué cuenta sale el pago." : "Elige la cuenta.");
-    if (["transfer", "card_payment"].includes(typeVal) && !toAccountId && !p.goalId) return err("Elige la cuenta destino.");
+    if (typeVal === "card_payment" && !toAccountId) return err("Elige la tarjeta que pagas.");
+    if (typeVal === "transfer" && !toAccountId && !p.goalId && !isThird) return err("Elige la cuenta destino o Tercero.");
     if (accountId && accountId === toAccountId) return err("Origen y destino son la misma cuenta.");
     if (!fd.get("date")) return err("Pon la fecha.");
     if (["loan_received", "loan_payment"].includes(typeVal) && !fd.get("debtId")) return err("Elige el préstamo.");
+    const srcAcc = data.accounts.find((a) => a.id === accountId);
+    const bankInterest = typeVal === "interest" && isBankInterestAccount(srcAcc);
+    let interestGrossCents, interestTaxCents, interestTaxBps;
+    let note = String(fd.get("note") || "").trim();
+    if (bankInterest) {
+      interestTaxCents = toCents(fd.get("interestTax"));
+      interestGrossCents = toCents(fd.get("interestGross")) || amountCents + interestTaxCents;
+      if (interestGrossCents - interestTaxCents !== amountCents) {
+        interestGrossCents = amountCents + interestTaxCents;
+      }
+      interestTaxBps = Math.round((parseFloat(fd.get("interestTaxPct")) || 0) * 100);
+      const short = `Bruto ${toInput(interestGrossCents)} − DGII ${toInput(interestTaxCents)} = neto ${toInput(amountCents)}`;
+      note = note.replace(/\s*·?\s*Bruto [\d.,]+ − DGII [\d.,]+ = neto [\d.,]+/i, "").trim();
+      note = (note ? `${note} · ${short}` : short).slice(0, 300);
+    }
     try {
       saveMovement({
         id: p.id || undefined, date: fd.get("date"), type: typeVal, amountCents,
-        commissionCents: historical ? 0 : toCents(fd.get("commission")),
+        commissionCents: historical || !commissionApplies(typeVal) ? 0 : toCents(fd.get("commission")),
         clientRef: p.bankRef?.startsWith("client:") ? p.bankRef.slice(7)
           : `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-        accountId: historical ? null : accountId, toAccountId: historical ? null : toAccountId, historical,
+        accountId: historical ? null : accountId, toAccountId: historical ? null : toAccountId,
+        thirdParty: historical ? 0 : (isThird ? 1 : 0), historical,
+        interestGrossCents, interestTaxCents, interestTaxBps,
         categoryId: fd.get("categoryId") ? Number(fd.get("categoryId")) : null,
         debtId: fd.get("debtId") ? Number(fd.get("debtId")) : null,
         goalId: p.goalId ?? null,
-        concept: String(fd.get("concept") || "").trim().slice(0, 160),
-        note: String(fd.get("note") || "").trim().slice(0, 300),
-        currency: data.accounts.find((a) => a.id === accountId)?.currency ?? "DOP",
+        concept: (String(fd.get("concept") || "").trim() || (p.id ? "" : p.concept || "")).slice(0, 160),
+        note,
+        currency: srcAcc?.currency ?? "DOP",
       });
     } catch (ex) {
       return err(ex.message);
@@ -2916,7 +3118,7 @@ function openAccountForm(account) {
   openSheet(a ? `Editar ${a.name}` : "Nueva cuenta", "chest", `
     <form id="account-form" class="form" novalidate>
       <div class="cols2">
-        ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la cuenta" maxlength="60" value="${esc(a?.name ?? "")}">`)}
+        ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la cuenta" maxlength="60" placeholder="Ej. BDI digital" value="${esc(a?.name ?? "")}">`)}
         ${field("Banco", `<input class="input" name="bank" aria-label="Banco" maxlength="40" placeholder="Qik, Popular…" value="${esc(a?.bank ?? "")}">`)}
       </div>
       <div class="cols2">
@@ -2928,48 +3130,48 @@ function openAccountForm(account) {
       </div>
       <div class="cols2">
         <div id="acc-balance-wrap" class="${kind === "credit" ? "hidden" : ""}">
-          ${field(a ? "Saldo actual" : "Saldo inicial", `<input class="input" name="opening" aria-label="${a ? "Saldo actual" : "Saldo inicial"}" inputmode="decimal" value="${a ? toInput(a.balanceCents) : ""}">`)}
+          ${field(a ? "Saldo actual" : "Saldo inicial", `<input class="input" name="opening" aria-label="${a ? "Saldo actual" : "Saldo inicial"}" inputmode="decimal" placeholder="0.00" value="${a ? moneyValue(a.balanceCents) : ""}">`)}
         </div>
-        ${field("Últimos 4 dígitos", `<input class="input" name="last4" aria-label="Últimos 4 dígitos" inputmode="numeric" maxlength="8" value="${esc(a?.last4 ?? "")}">`)}
+        ${field("Últimos 4 dígitos", `<input class="input" name="last4" aria-label="Últimos 4 dígitos" inputmode="numeric" maxlength="8" placeholder="0000" value="${esc(a?.last4 ?? "")}">`)}
       </div>
-      <div id="acc-rate-wrap" class="${kind === "credit" ? "hidden" : ""}">
+      <div id="acc-rate-wrap" class="${isBankInterestAccount(a || { kind, name: "", bank: "" }) ? "" : "hidden"}">
         <div class="cols2">
-          ${field("Tasa nominal anual %", `<input class="input" name="rate" aria-label="Tasa nominal anual" inputmode="decimal" value="${a ? a.rateBps / 100 : 0}">`)}
-          ${field("Retención DGII %", `<input class="input" name="tax" aria-label="Retención DGII porcentaje" inputmode="decimal" value="${a ? a.taxBps / 100 : 10}">`)}
+          ${field("Tasa nominal anual %", `<input class="input" name="rate" aria-label="Tasa nominal anual" inputmode="decimal" placeholder="0" value="${a ? numValue((a.rateBps || 0) / 100) : ""}">`)}
+          <div id="acc-tax-wrap">${field("Retención DGII %", `<input class="input" name="tax" aria-label="Retención DGII porcentaje" inputmode="decimal" placeholder="${a ? "0" : "10"}" value="${a ? numValue(accountTaxBps(a) / 100) : ""}">`)}</div>
         </div>
         <p id="acc-net-rate" class="note-box"></p>
       </div>
       <div id="acc-fund-wrap" class="${kind === "investment" ? "" : "hidden"}">
         <div class="cols2">
-          ${field("Cuotas", `<input class="input" name="units" aria-label="Cuotas del fondo" inputmode="decimal" placeholder="0" value="${a && a.unitsMicro > 0 ? a.unitsMicro / 1e6 : ""}">`)}
-          ${field(`Valor cuota${a?.quotaDate ? ` · ${dateLabel(a.quotaDate)}` : ""}`, `<input class="input" name="quotaValue" aria-label="Valor cuota" inputmode="decimal" placeholder="0" value="${a && a.quotaValueMicro > 0 ? a.quotaValueMicro / 1e6 : ""}">`)}
+          ${field("Cuotas", `<input class="input" name="units" aria-label="Cuotas del fondo" inputmode="decimal" placeholder="0.000000" value="${a && a.unitsMicro > 0 ? a.unitsMicro / 1e6 : ""}">`)}
+          ${field(`Valor cuota${a?.quotaDate ? ` · ${dateLabel(a.quotaDate)}` : ""}`, `<input class="input" name="quotaValue" aria-label="Valor cuota" inputmode="decimal" placeholder="0.00" value="${a && a.quotaValueMicro > 0 ? a.quotaValueMicro / 1e6 : ""}">`)}
         </div>
       </div>
       <div id="acc-credit-wrap" class="${kind === "credit" ? "" : "hidden"}">
         <div class="cols2">
-          ${field("Límite real del banco", `<input class="input" name="limit" aria-label="Límite real del banco" inputmode="decimal" value="${a ? toInput(a.creditLimitCents) : ""}">`)}
+          ${field("Límite real del banco", `<input class="input" name="limit" aria-label="Límite real del banco" inputmode="decimal" placeholder="0.00" value="${a ? moneyValue(a.creditLimitCents) : ""}">`)}
           ${field("Límite ajustado", `<input class="input" name="adjustedLimit" aria-label="Límite ajustado por ti" inputmode="decimal" placeholder="Ej. 5000" value="${a && a.adjustedLimitCents > 0 ? toInput(a.adjustedLimitCents) : ""}">`)}
-          ${field("Deuda bruta actual", `<input class="input" name="grossDebt" aria-label="Deuda bruta actual" inputmode="decimal" value="${a ? toInput(a.grossDebtCents) : ""}">`)}
-          ${field("Cashback ya aplicado", `<input class="input" name="cashbackApplied" aria-label="Cashback ya aplicado" inputmode="decimal" value="${a ? toInput(a.cashbackAppliedCents) : ""}">`)}
-          ${field("Disponible", `<input class="input" name="available" aria-label="Disponible bajo tu techo" inputmode="decimal" value="${a ? toInput(Math.max(0, a.availableCents)) : ""}">`)}
-          ${field("Zona segura %", `<input class="input" name="safeUse" aria-label="Zona segura porcentaje del límite ajustado" inputmode="decimal" value="${a ? a.safeUseBps / 100 : 30}">`)}
-          ${field("Garantía bloqueada", `<input class="input" name="guarantee" aria-label="Garantía" inputmode="decimal" value="${a ? toInput(a.guaranteeCents) : ""}">`)}
-          ${field("Día de corte", `<input class="input" name="cutDay" aria-label="Día de corte" inputmode="numeric" value="${a?.cutDay ?? 0}">`)}
-          ${field("Día de vencimiento", `<input class="input" name="dueDay" aria-label="Día de vencimiento" inputmode="numeric" value="${a?.dueDay ?? 0}">`)}
+          ${field("Deuda bruta actual", `<input class="input" name="grossDebt" aria-label="Deuda bruta actual" inputmode="decimal" placeholder="0.00" value="${a ? moneyValue(a.grossDebtCents) : ""}">`)}
+          ${field("Cashback ya aplicado", `<input class="input" name="cashbackApplied" aria-label="Cashback ya aplicado" inputmode="decimal" placeholder="0.00" value="${a ? moneyValue(a.cashbackAppliedCents) : ""}">`)}
+          ${field("Disponible", `<input class="input" name="available" aria-label="Disponible bajo tu techo" inputmode="decimal" placeholder="0.00" value="${a ? moneyValue(Math.max(0, a.availableCents)) : ""}">`)}
+          ${field("Zona segura %", `<input class="input" name="safeUse" aria-label="Zona segura porcentaje del límite ajustado" inputmode="decimal" placeholder="${a ? "0" : "30"}" value="${a ? numValue((a.safeUseBps || 0) / 100) : ""}">`)}
+          ${field("Garantía bloqueada", `<input class="input" name="guarantee" aria-label="Garantía" inputmode="decimal" placeholder="0.00" value="${a ? moneyValue(a.guaranteeCents) : ""}">`)}
+          ${field("Día de corte", `<input class="input" name="cutDay" aria-label="Día de corte" inputmode="numeric" placeholder="0" value="${numValue(a?.cutDay ?? 0)}">`)}
+          ${field("Día de vencimiento", `<input class="input" name="dueDay" aria-label="Día de vencimiento" inputmode="numeric" placeholder="0" value="${numValue(a?.dueDay ?? 0)}">`)}
         </div>
         <p class="note-box" id="acc-net-debt"></p>
         <div class="cols2">
-          ${field("Cashback %", `<input class="input" name="cashbackRate" aria-label="Cashback base porcentaje" inputmode="decimal" value="${a ? a.cashbackRateBps / 100 : 1}">`)}
-          ${field("Promo % extra", `<input class="input" name="promoRate" aria-label="Promoción cashback porcentaje extra" inputmode="decimal" value="${a ? a.cashbackPromoRateBps / 100 : 0}">`)}
+          ${field("Cashback %", `<input class="input" name="cashbackRate" aria-label="Cashback base porcentaje" inputmode="decimal" placeholder="${a ? "0" : "1"}" value="${a ? numValue((a.cashbackRateBps || 0) / 100) : ""}">`)}
+          ${field("Promo % extra", `<input class="input" name="promoRate" aria-label="Promoción cashback porcentaje extra" inputmode="decimal" placeholder="0" value="${a ? numValue((a.cashbackPromoRateBps || 0) / 100) : ""}">`)}
         </div>
-        ${field("Nota promo", `<input class="input" name="promoNote" aria-label="Nota de la promoción" maxlength="160" value="${esc(a?.cashbackPromoNote ?? "")}">`)}
+        ${field("Nota promo", `<input class="input" name="promoNote" aria-label="Nota de la promoción" maxlength="160" placeholder="Opcional" value="${esc(a?.cashbackPromoNote ?? "")}">`)}
         <label class="check"><input type="checkbox" name="qikUpActive" aria-label="Qik Up activo" ${a?.qikUpActive ? "checked" : ""}><span><b>Qik Up activo</b></span></label>
         <div class="cols2">
-          ${field("Qik Up %", `<input class="input" name="qikUpRate" aria-label="Qik Up porcentaje" inputmode="decimal" value="${a ? a.qikUpRateBps / 100 : 2}">`)}
-          ${field("Nota Qik Up", `<input class="input" name="qikUpNote" aria-label="Nota Qik Up" maxlength="200" value="${esc(a?.qikUpNote ?? "")}">`)}
+          ${field("Qik Up %", `<input class="input" name="qikUpRate" aria-label="Qik Up porcentaje" inputmode="decimal" placeholder="${a ? "0" : "2"}" value="${a ? numValue((a.qikUpRateBps || 0) / 100) : ""}">`)}
+          ${field("Nota Qik Up", `<input class="input" name="qikUpNote" aria-label="Nota Qik Up" maxlength="200" placeholder="Opcional" value="${esc(a?.qikUpNote ?? "")}">`)}
         </div>
       </div>
-      ${field("Nota del producto", `<input class="input" name="productNote" aria-label="Nota del producto" maxlength="200" value="${esc(a?.productNote ?? "")}">`)}
+      ${field("Nota del producto", `<input class="input" name="productNote" aria-label="Nota del producto" maxlength="200" placeholder="Opcional" value="${esc(a?.productNote ?? "")}">`)}
       <p id="acc-error" role="alert" class="small bold red hidden"></p>
       <button type="submit" class="btn-gold">Guardar cuenta</button>
     </form>`);
@@ -2979,7 +3181,7 @@ function openAccountForm(account) {
   const syncAvailable = () => {
     const c = ceiling();
     if (c > 0) {
-      form.elements.available.value = toInput(Math.max(0,
+      form.elements.available.value = moneyValue(Math.max(0,
         c - (toCents(form.elements.grossDebt.value) - toCents(form.elements.cashbackApplied.value))));
     }
     $("#acc-net-debt").innerHTML =
@@ -2988,19 +3190,20 @@ function openAccountForm(account) {
   const update = (e) => {
     const k = form.elements.kind.value;
     $("#acc-balance-wrap").classList.toggle("hidden", k === "credit");
-    $("#acc-rate-wrap").classList.toggle("hidden", k === "credit");
+    const bankInterest = isBankInterestAccount({ kind: k, name: form.elements.name.value, bank: form.elements.bank.value });
+    $("#acc-rate-wrap").classList.toggle("hidden", !bankInterest);
+    $("#acc-tax-wrap").classList.toggle("hidden", !bankInterest);
     $("#acc-fund-wrap").classList.toggle("hidden", k !== "investment");
     $("#acc-credit-wrap").classList.toggle("hidden", k !== "credit");
     const rateNum = parseFloat(form.elements.rate.value) || 0;
     const taxNum = parseFloat(form.elements.tax.value) || 0;
-    const isAfi = /afi/i.test(`${form.elements.name.value} ${form.elements.bank.value}`);
-    $("#acc-net-rate").innerHTML = !isAfi && rateNum > 0
+    $("#acc-net-rate").innerHTML = bankInterest && rateNum > 0
       ? `Neta aprox. <b>${(rateNum * (1 - taxNum / 100)).toFixed(2)}%</b>` : "";
-    $("#acc-net-rate").classList.toggle("hidden", isAfi || rateNum <= 0);
+    $("#acc-net-rate").classList.toggle("hidden", !bankInterest || rateNum <= 0);
     if (e && e.target.name === "available") {
       const c = ceiling();
       if (c > 0) {
-        form.elements.grossDebt.value = toInput(Math.max(0,
+        form.elements.grossDebt.value = moneyValue(Math.max(0,
           c - toCents(form.elements.available.value) + toCents(form.elements.cashbackApplied.value)));
       }
       $("#acc-net-debt").innerHTML =
@@ -3038,19 +3241,27 @@ function openAccountForm(account) {
         quotaValueMicro: k === "investment" ? Math.round((parseFloat(fd.get("quotaValue")) || 0) * 1e6) : (a?.quotaValueMicro ?? 0),
         quotaDate: a?.quotaDate ?? "",
         last4: String(fd.get("last4") || "").trim(),
-        rateBps: k === "credit" ? (a?.rateBps ?? 0) : Math.round((parseFloat(fd.get("rate")) || 0) * 100),
-        taxBps: k === "credit" ? (a?.taxBps ?? 0) : Math.round((parseFloat(fd.get("tax")) || 0) * 100),
+        rateBps: k === "credit" || k === "cash" || k === "blocked"
+          ? (k === "credit" ? (a?.rateBps ?? 0) : 0)
+          : Math.round((parseFloat(fd.get("rate")) || 0) * 100),
+        taxBps: isBankInterestAccount({ kind: k, name: fd.get("name"), bank: fd.get("bank") })
+          ? (String(fd.get("tax") ?? "").trim() === "" ? (a ? 0 : 1000)
+            : Math.round((parseFloat(fd.get("tax")) || 0) * 100))
+          : 0,
         productNote: String(fd.get("productNote") || "").trim(),
         creditLimitCents: toCents(fd.get("limit")), adjustedLimitCents: toCents(fd.get("adjustedLimit")),
-        safeUseBps: Math.round((parseFloat(fd.get("safeUse")) || 0) * 100),
+        safeUseBps: String(fd.get("safeUse") ?? "").trim() === "" && !a
+          ? 3000 : Math.round((parseFloat(fd.get("safeUse")) || 0) * 100),
         guaranteeCents: toCents(fd.get("guarantee")),
         cutDay: Number(fd.get("cutDay")) || 0, dueDay: Number(fd.get("dueDay")) || 0,
         color: a?.color ?? "#f6c6d8",
-        cashbackRateBps: Math.round((parseFloat(fd.get("cashbackRate")) || 0) * 100),
+        cashbackRateBps: String(fd.get("cashbackRate") ?? "").trim() === "" && !a
+          ? 100 : Math.round((parseFloat(fd.get("cashbackRate")) || 0) * 100),
         cashbackPromoRateBps: Math.round((parseFloat(fd.get("promoRate")) || 0) * 100),
         cashbackPromoNote: String(fd.get("promoNote") || "").trim(),
         qikUpActive: fd.get("qikUpActive") ? 1 : 0,
-        qikUpRateBps: Math.round((parseFloat(fd.get("qikUpRate")) || 0) * 100),
+        qikUpRateBps: String(fd.get("qikUpRate") ?? "").trim() === "" && !a
+          ? 200 : Math.round((parseFloat(fd.get("qikUpRate")) || 0) * 100),
         qikUpNote: String(fd.get("qikUpNote") || "").trim(),
         debtCents: k === "credit" ? toCents(fd.get("grossDebt")) : undefined,
         cashbackCents: k === "credit" ? toCents(fd.get("cashbackApplied")) : undefined,
@@ -3071,17 +3282,17 @@ function openCategoryForm(category) {
     ["expense", "fee"].includes(r.type) && r.categoryId === c.id && r.everyDays > 45 && r.active) : [];
   const kind = c?.kind ?? "expense";
   const budget = c?.kind === "income"
-    ? (linkedIncome ? toInput(linkedIncome.amountCents) : "")
-    : (c ? toInput(c.budgetCents) : "");
+    ? (linkedIncome ? moneyValue(linkedIncome.amountCents) : "")
+    : (c ? moneyValue(c.budgetCents) : "");
   openSheet(c ? `Editar ${c.name}` : "Nueva categoría", "tag", `
     <form id="category-form" class="form" novalidate>
-      ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la categoría" maxlength="50" value="${esc(c?.name ?? "")}">`)}
+      ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la categoría" maxlength="50" placeholder="Ej. Comida" value="${esc(c?.name ?? "")}">`)}
       <div class="cols2">
         ${field("Tipo", `<select class="input" name="kind" aria-label="Tipo de categoría" id="cat-kind">
           <option value="expense" ${kind === "expense" ? "selected" : ""}>Gasto</option>
           <option value="income" ${kind === "income" ? "selected" : ""}>Ingreso</option></select>`)}
         ${field(kind === "income" ? "Esperado mensual" : "Límite mensual",
-          `<input class="input" name="budget" aria-label="${kind === "income" ? "Esperado mensual" : "Límite mensual"}" inputmode="decimal" placeholder="Monto" value="${budget}">`)}
+          `<input class="input" name="budget" aria-label="${kind === "income" ? "Esperado mensual" : "Límite mensual"}" inputmode="decimal" placeholder="0.00" value="${budget}">`)}
       </div>
       ${kind === "income" && linkedIncome ? `<p class="small dim">Sale del recurrente ${esc(linkedIncome.name)} · se cuenta una sola vez.</p>` : ""}
       ${kind === "expense" && linkedExtras.length ? `<p class="small dim">Base sin ${linkedExtras.map((r) => `${esc(r.name)} ${fmt(r.amountCents)}`).join(", ")}: se suma solo el mes que toca.</p>` : ""}
@@ -3119,23 +3330,30 @@ function openCategoryForm(category) {
 function openRecurrentForm(recurrent) {
   const data = deriveState(month);
   const r = recurrent;
+  const destInit = r?.toAccountId ??
+    ((r?.thirdParty || (r && r.type === "transfer" && !r.goalId)) ? "third" : "");
   openSheet(r ? `Editar ${r.name}` : "Nuevo recurrente", "recurrent", `
     <form id="recurrent-form" class="form" novalidate>
-      ${field("Nombre", `<input class="input" name="name" aria-label="Nombre del recurrente" maxlength="70" value="${esc(r?.name ?? "")}">`)}
+      ${field("Nombre", `<input class="input" name="name" aria-label="Nombre del recurrente" maxlength="70" placeholder="Ej. Internet" value="${esc(r?.name ?? "")}">`)}
       <div class="cols2">
         ${field("Tipo", `<select class="input" name="type" aria-label="Tipo de recurrente">
           ${["income", "expense", "transfer", "card_payment", "loan_payment", "fee"].map((k) =>
             `<option value="${k}" ${(r?.type ?? "expense") === k ? "selected" : ""}>${TYPE_LABEL[k]}</option>`).join("")}</select>`)}
-        ${field("Monto", `<input class="input" name="amount" aria-label="Monto recurrente" inputmode="decimal" value="${r ? toInput(r.amountCents) : ""}">`)}
+        ${field("Monto", `<input class="input" name="amount" aria-label="Monto recurrente" inputmode="decimal" placeholder="0.00" value="${r ? moneyValue(r.amountCents) : ""}">`)}
       </div>
       <div class="cols2">
-        ${field("Comisión", `<input class="input" name="commission" aria-label="Comisión recurrente" inputmode="decimal" value="${r ? toInput(r.commissionCents) : ""}">`)}
-        ${field("Sube cada vez", `<input class="input" name="step" aria-label="Incremento por vez" inputmode="decimal" value="${r ? toInput(r.stepCents) : "0"}">`)}
+        <div id="rec-commission-wrap" class="${commissionApplies(r?.type ?? "expense") ? "" : "hidden"}">
+        ${field("Comisión", `<input class="input" name="commission" aria-label="Comisión recurrente" inputmode="decimal" placeholder="0.00" value="${r ? moneyValue(r.commissionCents) : ""}">`)}
+        </div>
+        ${field("Sube cada vez", `<input class="input" name="step" aria-label="Incremento por vez" inputmode="decimal" placeholder="0.00" value="${r ? moneyValue(r.stepCents) : ""}">`)}
       </div>
+      <div id="rec-commission-note"></div>
       ${field("Cuenta origen", `<select class="input" name="accountId" aria-label="Cuenta origen recurrente">
         <option value="">Elige…</option>${accountOptions(data, r?.accountId)}</select>`)}
-      ${field("Cuenta destino", `<select class="input" name="toAccountId" aria-label="Cuenta destino recurrente">
-        <option value="">Ninguna</option>${accountOptions(data, r?.toAccountId, false)}</select>`)}
+      <div id="rec-dest-wrap">${field("Cuenta destino", `<select class="input" name="toAccountId" aria-label="Cuenta destino recurrente">
+        <option value="">${r?.goalId ? "Meta (sin cuenta)" : "Ninguna"}</option>
+        ${r?.goalId ? "" : `<option value="third" ${String(destInit) === "third" ? "selected" : ""}>Tercero</option>`}
+        ${accountOptions(data, destInit, false)}</select>`)}</div>
       ${field("Categoría", `<select class="input" name="categoryId" aria-label="Categoría recurrente">
         <option value="">Sin categoría</option>
         ${data.categories.map((c) => `<option value="${c.id}" ${String(r?.categoryId ?? "") === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>`)}
@@ -3146,21 +3364,40 @@ function openRecurrentForm(recurrent) {
         ${field("Próxima fecha", `<input class="input" type="date" name="nextDate" aria-label="Próxima fecha" value="${r?.nextDate ?? data.today}">`)}
       </div>
       <label class="check" style="background:transparent;padding:0"><input type="checkbox" name="active" ${!r || r.active ? "checked" : ""}> Activo</label>
-      ${field("Nota", `<input class="input" name="note" aria-label="Nota recurrente" maxlength="200" value="${esc(r?.note ?? "")}">`)}
+      ${field("Nota", `<input class="input" name="note" aria-label="Nota recurrente" maxlength="200" placeholder="Opcional" value="${esc(r?.note ?? "")}">`)}
       <p id="rec-error" role="alert" class="small bold red hidden"></p>
       <button type="submit" class="btn-gold">Guardar</button>
     </form>`);
   const form = $("#recurrent-form");
-  let commissionTouched = Boolean(r);
+  const srcInit = data.accounts.find((a) => a.id === r?.accountId);
+  const dstInit = data.accounts.find((a) => a.id === r?.toAccountId);
+  let commissionTouched = Boolean(r) &&
+    (r.commissionCents || 0) !== suggestedCommission(r.type, r.amountCents, srcInit, dstInit);
+  const updateRecurrent = () => {
+    const fd = new FormData(form);
+    const t = fd.get("type");
+    const amountCents = toCents(fd.get("amount"));
+    const src = data.accounts.find((a) => a.id === Number(fd.get("accountId")));
+    const destRaw = fd.get("toAccountId");
+    const isThird = t === "transfer" && destRaw === "third" && !r?.goalId;
+    const dst = data.accounts.find((a) => a.id === Number(destRaw));
+    const applies = commissionApplies(t);
+    $("#rec-commission-wrap").classList.toggle("hidden", !applies);
+    $("#rec-dest-wrap").classList.toggle("hidden", !["transfer", "card_payment"].includes(t));
+    if (applies && !commissionTouched) {
+      const suggested = suggestedCommission(t, amountCents, src, dst);
+      form.elements.commission.value = suggested > 0 ? toInput(suggested) : "";
+    }
+    const commissionCents = applies ? toCents(form.elements.commission.value) : 0;
+    $("#rec-commission-note").innerHTML = applies && amountCents > 0 && (commissionCents > 0 || isThird)
+      ? `<p class="note-box">Salen <b>${fmt(amountCents + commissionCents)}</b>${src ? ` de ${esc(src.name)}` : ""} (${fmt(amountCents)} + ${fmt(commissionCents)} comisión)${dst ? ` · entra ${fmt(amountCents)} a ${esc(dst.name)}` : isThird ? ` · entra ${fmt(amountCents)} a Tercero` : ""}</p>`
+      : "";
+  };
   form.addEventListener("input", (e) => {
     if (e.target.name === "commission") commissionTouched = true;
-    if (commissionTouched) return;
-    const fd = new FormData(form);
-    const src = data.accounts.find((a) => a.id === Number(fd.get("accountId")));
-    const dst = data.accounts.find((a) => a.id === Number(fd.get("toAccountId")));
-    const suggested = suggestedCommission(fd.get("type"), toCents(fd.get("amount")), src, dst);
-    form.elements.commission.value = suggested > 0 ? toInput(suggested) : "";
+    updateRecurrent();
   });
+  updateRecurrent();
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     const fd = new FormData(form);
@@ -3172,15 +3409,23 @@ function openRecurrentForm(recurrent) {
     if (!String(fd.get("name")).trim()) return err("Ponle un nombre.");
     if (toCents(fd.get("amount")) <= 0) return err("Pon un monto mayor que cero.");
     if (!fd.get("accountId")) return err("Elige la cuenta origen.");
-    if (["transfer", "card_payment"].includes(fd.get("type")) && !fd.get("toAccountId") && !r?.goalId) {
-      return err("Elige la cuenta destino.");
+    const destRaw = fd.get("toAccountId");
+    const isThird = fd.get("type") === "transfer" && destRaw === "third" && !r?.goalId;
+    if (fd.get("type") === "card_payment" && (!destRaw || destRaw === "third")) {
+      return err("Elige la tarjeta que pagas.");
+    }
+    if (fd.get("type") === "transfer" && !destRaw && !r?.goalId) {
+      return err("Elige la cuenta destino o Tercero.");
     }
     try {
       saveRecurrent({
         id: r?.id, name: String(fd.get("name")).trim(), type: fd.get("type"),
-        amountCents: toCents(fd.get("amount")), commissionCents: toCents(fd.get("commission")),
+        amountCents: toCents(fd.get("amount")),
+        commissionCents: commissionApplies(fd.get("type")) ? toCents(fd.get("commission")) : 0,
         accountId: fd.get("accountId") ? Number(fd.get("accountId")) : null,
-        toAccountId: fd.get("toAccountId") ? Number(fd.get("toAccountId")) : null,
+        toAccountId: destRaw && destRaw !== "third" && ["transfer", "card_payment"].includes(fd.get("type"))
+          ? Number(destRaw) : null,
+        thirdParty: isThird ? 1 : 0,
         categoryId: fd.get("categoryId") ? Number(fd.get("categoryId")) : null,
         debtId: r?.debtId ?? null, goalId: r?.goalId ?? null,
         everyDays: Number(fd.get("everyDays")) || 30, nextDate: fd.get("nextDate"),
@@ -3205,13 +3450,13 @@ function openDebtForm(debt) {
         <option value="active" ${!settled ? "selected" : ""}>Activo · todavía debo</option>
         <option value="settled" ${settled ? "selected" : ""}>Ya saldado · histórico</option></select>`)}
       <div id="debt-active-wrap" class="${settled ? "hidden" : ""}">
-        ${field("Monto que debes hoy", `<input class="input" name="opening" aria-label="Monto de la deuda" inputmode="decimal" value="${d && !settled ? toInput(d.balanceCents) : ""}">`)}
+        ${field("Monto que debes hoy", `<input class="input" name="opening" aria-label="Monto de la deuda" inputmode="decimal" placeholder="0.00" value="${d && !settled ? moneyValue(d.balanceCents) : ""}">`)}
       </div>
       <div id="debt-settled-wrap" class="${settled ? "" : "hidden"}">
         <p class="note-box">Histórico: no pide cuenta y no descuenta tus saldos de hoy. Saldo queda en RD$0.</p>
         <div class="cols2">
-          ${field("Deuda original", `<input class="input" name="original" aria-label="Deuda original" inputmode="decimal" value="${d?.originalCents ? toInput(d.originalCents) : ""}">`)}
-          ${field("Total pagado / reconocido", `<input class="input" name="historicalPaid" aria-label="Total pagado o reconocido" inputmode="decimal" value="${d?.historicalPaidCents ? toInput(d.historicalPaidCents) : ""}">`)}
+          ${field("Deuda original", `<input class="input" name="original" aria-label="Deuda original" inputmode="decimal" placeholder="0.00" value="${d?.originalCents ? moneyValue(d.originalCents) : ""}">`)}
+          ${field("Total pagado / reconocido", `<input class="input" name="historicalPaid" aria-label="Total pagado o reconocido" inputmode="decimal" placeholder="0.00" value="${d?.historicalPaidCents ? moneyValue(d.historicalPaidCents) : ""}">`)}
         </div>
         <p class="small bold" id="debt-diff"></p>
         <div class="cols2">
@@ -3258,15 +3503,15 @@ function openGoalForm(goal) {
   const g = goal;
   openSheet(g ? `Editar ${g.name}` : "Nueva meta", "target", `
     <form id="goal-form" class="form" novalidate>
-      ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la meta" maxlength="60" value="${esc(g?.name ?? "")}">`)}
+      ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la meta" maxlength="60" placeholder="Ej. Viaje" value="${esc(g?.name ?? "")}">`)}
       <div class="cols2">
-        ${field("Meta total", `<input class="input" name="target" aria-label="Meta total" inputmode="decimal" value="${g ? toInput(g.targetCents) : ""}">`)}
-        ${field("Ya acumulado", `<input class="input" name="current" aria-label="Ya acumulado" inputmode="decimal" value="${g ? toInput(g.currentComputedCents) : ""}">`)}
+        ${field("Meta total", `<input class="input" name="target" aria-label="Meta total" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.targetCents) : ""}">`)}
+        ${field("Ya acumulado", `<input class="input" name="current" aria-label="Ya acumulado" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.currentComputedCents) : ""}">`)}
       </div>
-      ${field("Aporte mensual", `<input class="input" name="monthly" aria-label="Aporte mensual" inputmode="decimal" value="${g ? toInput(g.monthlyCents) : ""}">`)}
+      ${field("Aporte mensual", `<input class="input" name="monthly" aria-label="Aporte mensual" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.monthlyCents) : ""}">`)}
       ${field("Cuenta vinculada", `<select class="input" name="accountId" aria-label="Cuenta vinculada">
         <option value="">Ninguna</option>${accountOptions(data, g?.accountId, false)}</select>`)}
-      ${field("Nota", `<input class="input" name="note" aria-label="Nota de la meta" maxlength="200" value="${esc(g?.note ?? "")}">`)}
+      ${field("Nota", `<input class="input" name="note" aria-label="Nota de la meta" maxlength="200" placeholder="Opcional" value="${esc(g?.note ?? "")}">`)}
       <p id="goal-error" role="alert" class="small bold red hidden"></p>
       <button type="submit" class="btn-gold">Guardar</button>
     </form>`);
@@ -3315,7 +3560,7 @@ function renderHechizo() {
       </div>
       ${h.file && h.file.type === "application/pdf" && !h.busy ? `<button type="button" class="btn-soft" data-action="hz-read-pdf">Leer este PDF</button>` : ""}
       ${h.showPassword
-        ? field("Clave del PDF (no se guarda)", `<input class="input" type="password" id="hz-password" aria-label="Clave del PDF" autocomplete="off">`)
+        ? field("Clave del PDF (no se guarda)", `<input class="input" type="password" id="hz-password" aria-label="Clave del PDF" autocomplete="off" placeholder="••••••">`)
         : `<button type="button" class="bold" style="border:0;background:transparent;color:var(--petrol);text-decoration:underline;justify-self:start" data-action="hz-show-password">¿Tu PDF tiene clave?</button>`}
       ${h.error ? `<p role="alert" class="error-box">${esc(h.error)}</p>
         <button type="button" class="btn-soft" data-action="hz-manual">Llenar a mano</button>
@@ -3355,7 +3600,7 @@ function renderHechizo() {
           ${field("Fecha", `<input class="input" type="date" data-afi="date" value="${a.date || ""}">`)}
           ${field("Valor cuota", `<input class="input" data-afi="quota" inputmode="decimal" placeholder="1,776.455487" value="${quotaText}">`)}
           ${field("Cuotas", `<input class="input" data-afi="units" inputmode="decimal" placeholder="1.132959" value="${unitsText}">`)}
-          ${field("Saldo", `<input class="input" data-afi="balance" inputmode="decimal" placeholder="2,012.65" value="${a.balanceCents != null ? toInput(a.balanceCents) : ""}">`)}
+          ${field("Saldo", `<input class="input" data-afi="balance" inputmode="decimal" placeholder="0.00" value="${a.balanceCents != null ? moneyValue(a.balanceCents) : ""}">`)}
         </div>
         <button type="button" class="btn-gold" data-action="hz-confirm-afi" ${!h.accountId || !a.complete ? "disabled" : ""}>Actualizar AFI</button>
         ${h.error ? `<p role="alert" class="warn-box">${esc(h.error)}</p>` : ""}
@@ -3405,13 +3650,13 @@ function renderHechizo() {
             ${!selectedAccount || r.currency !== selectedAccount.currency ? `<select class="input" data-hz="currency" data-i="${i}" aria-label="Moneda del movimiento">
               <option value="DOP" ${r.currency === "DOP" ? "selected" : ""}>RD$</option>
               <option value="USD" ${r.currency === "USD" ? "selected" : ""}>US$</option></select>` : ""}
-            ${["transfer", "card_payment", "loan_payment"].includes(r.type) ? `<input class="input" data-hz="commission" data-i="${i}" aria-label="Comisión del movimiento" inputmode="decimal" placeholder="Comisión" value="${r.commissionCents ? toInput(r.commissionCents) : ""}">` : ""}
+            ${["transfer", "card_payment", "loan_payment"].includes(r.type) ? `<input class="input" data-hz="commission" data-i="${i}" aria-label="Comisión del movimiento" inputmode="decimal" placeholder="0.00" value="${r.commissionCents ? moneyValue(r.commissionCents) : ""}">` : ""}
           </div>
           ${["transfer", "card_payment", "loan_payment"].includes(r.type) && r.direction === "debit" ? `<p class="small dim" style="margin-top:.5rem">Salen ${fmt(r.amountCents + r.commissionCents, r.currency)}${r.commissionCents ? ` (${fmt(r.amountCents, r.currency)} + ${fmt(r.commissionCents, r.currency)} comisión${r.commissionSource === "documento" ? " del documento" : " según banco"})` : " · sin comisión"}${r.reference ? ` · ref. ${esc(r.reference)}` : ""}</p>` : ""}
           ${r.grossCents != null ? `<p class="small dim" style="margin-top:.5rem">Bruto ${fmt(r.grossCents, r.currency)} − DGII ${fmt(r.withholdingCents || 0, r.currency)} = neto ${fmt(r.amountCents, r.currency)}</p>` : ""}
           ${["transfer", "card_payment"].includes(r.type) && r.direction === "debit" ? `<div style="margin-top:.5rem">
             <select class="input" data-hz="toAccountId" data-i="${i}" aria-label="Cuenta destino">
-              <option value="">Destino externo / sin cuenta</option>
+              <option value="">${r.type === "transfer" ? "Tercero" : "Elige la tarjeta…"}</option>
               ${data.accounts.filter((a) => a.id !== Number(h.accountId)).map((a) =>
                 `<option value="${a.id}" ${String(r.toAccountId ?? "") === String(a.id) ? "selected" : ""}>→ ${esc(a.name)}${a.last4 ? ` ···${esc(a.last4)}` : ""}</option>`).join("")}
             </select></div>` : ""}
@@ -3419,7 +3664,7 @@ function renderHechizo() {
             <span class="dim">Balance</span>
             <input data-hz="balance" data-i="${i}" aria-label="Balance después del movimiento" inputmode="decimal"
               style="width:7rem;border:1px solid var(--border);border-radius:.75rem;padding:.3rem .5rem;text-align:right"
-              value="${toInput(r.balanceAfterCents)}"></div>` : ""}
+              placeholder="0.00" value="${moneyValue(r.balanceAfterCents)}"></div>` : ""}
         </div>`).join("")}
       </div>
       <button type="button" class="btn-soft" data-action="hz-add-row">${icon("plus", 16)} Añadir fila</button>
@@ -3556,7 +3801,12 @@ function bindHechizo() {
       if (key === "include") row.include = el.checked;
       else if (key === "reviewed") row.reviewed = el.checked;
       else if (key === "concept") row.concept = el.value;
-      else if (key === "amount") row.amountCents = toCents(el.value);
+      else if (key === "amount") {
+        row.amountCents = toCents(el.value);
+        if (row.type === "interest" && row.grossCents != null) {
+          row.withholdingCents = Math.max(0, row.grossCents - row.amountCents);
+        }
+      }
       else if (key === "commission") { row.commissionCents = toCents(el.value); row.commissionTouched = true; row.commissionSource = "manual"; }
       else if (key === "date") row.date = el.value;
       else if (key === "direction") row.direction = el.value;

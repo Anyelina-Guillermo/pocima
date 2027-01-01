@@ -400,3 +400,6 @@ table{display:block;max-width:100%;overflow-x:auto}
 .fold:not([open]) .fold-arrow{transform:rotate(-90deg)}
 .to-top{position:fixed;right:1rem;bottom:calc(5.5rem + env(safe-area-inset-bottom));z-index:45;width:2.75rem;height:2.75rem;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--petrol);font-size:1.25rem;font-weight:800;box-shadow:0 4px 16px rgba(0,0,0,.15);opacity:0;pointer-events:none;transform:translateY(.5rem);transition:opacity .2s,transform .2s}
 .to-top.show{opacity:1;pointer-events:auto;transform:none}
+
+/* Placeholder difuminado: 0.00/Ej… no es valor; al teclear se reemplaza. */
+input::placeholder,textarea::placeholder{color:var(--dim);opacity:.45}
