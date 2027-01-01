@@ -440,6 +440,11 @@ function finishNotice({ keepUndo = false } = {}) {
   notice = "";
   pumpNotices();
 }
+function clearFundsNotice() {
+  noticeQueue = noticeQueue.filter((n) => !/no alcanza:/.test(n.msg));
+  if (noticeActive && /no alcanza:/.test(noticeActive.msg)) finishNotice();
+  else renderNotice();
+}
 function setNotice(msg, kind = "ok", opts = {}) {
   if (!msg) return null;
   // Sin duplicados: mismo texto ya visible o en cola no se repite.
@@ -5272,7 +5277,6 @@ function renderHechizo() {
         <button type="button" class="btn-soft" data-action="hz-reset">Leer otro</button>
       </div>`;
       openSheet("Hechizo lector", "wand", inner);
-      bindHechizo();
       return;
     }
     inner = `<div class="form">
@@ -5350,7 +5354,6 @@ function renderHechizo() {
     </div>`;
   }
   openSheet("Hechizo lector", "wand", inner);
-  bindHechizo();
 }
 function applyHechizoPreview(preview, sourceKind) {
   const data = deriveState(month);
@@ -5512,7 +5515,13 @@ function bindHechizo() {
     renderHechizo();
   });
   const historyChk = $("#hz-history");
-  if (historyChk) historyChk.addEventListener("change", () => { h.asHistory = historyChk.checked; renderHechizo(); });
+  if (historyChk) historyChk.addEventListener("change", () => {
+    h.asHistory = historyChk.checked;
+    // Histórico no mueve saldos ni exige fondos: el aviso anterior de
+    // "no alcanza" deja de aplicar en cuanto se marca.
+    if (h.asHistory) { h.error = ""; clearFundsNotice(); }
+    renderHechizo();
+  });
   document.querySelectorAll("[data-afi]").forEach((el) => {
     el.addEventListener("change", () => {
       const a = h.preview?.afi; if (!a) return;
@@ -5586,6 +5595,10 @@ function bindHechizo() {
 
 /* ---------- Acciones globales ---------- */
 function bindDynamic(data) {
+  // Cada render recrea el DOM: si la hoja del Hechizo sigue abierta hay
+  // que re-enlazarla, o Historial/filas se ven marcados pero el estado
+  // interno no cambia (y Guardar valida fondos como si no fuera historial).
+  if (hechizo && document.querySelector("#hz-history, #hz-pdf, #hz-image")) bindHechizo();
   document.querySelectorAll("details[data-fold]").forEach((d) => {
     d.addEventListener("toggle", () => {
       foldState[d.dataset.fold] = d.open;
