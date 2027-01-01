@@ -5211,7 +5211,62 @@ function openHechizo() {
   hechizo = { preview: null, rows: [], accountId: "", asHistory: false, sourceKind: "pdf", file: null, error: "", busy: "", showPassword: false, pdfPassword: "", pdfPasswordTimer: 0, pdfReading: false, pdfPasswordPending: false };
   renderHechizo();
 }
-function renderHechizo() {
+
+function hechizoSelector(el) {
+  if (!el || !el.closest?.(".sheet")) return "";
+  if (el.id) return `#${el.id}`;
+  if (el.dataset?.hz) return `[data-hz="${el.dataset.hz}"][data-i="${el.dataset.i}"]`;
+  if (el.dataset?.afi) return `[data-afi="${el.dataset.afi}"]`;
+  if (el.dataset?.action) return `[data-action="${el.dataset.action}"]${el.dataset.i != null ? `[data-i="${el.dataset.i}"]` : ""}`;
+  return "";
+}
+function captureHechizoView(el) {
+  const sheet = document.querySelector(".sheet");
+  if (!sheet || !el) return null;
+  const active = document.activeElement;
+  const focusEl = active && active !== document.body && active.closest?.(".sheet") ? active : null;
+  const pending = hechizo?.pendingFocusSelector && Date.now() - (hechizo.pendingFocusAt || 0) < 1500
+    ? hechizo.pendingFocusSelector : "";
+  if (hechizo) { hechizo.pendingFocusSelector = ""; hechizo.pendingFocusAt = 0; }
+  return {
+    selector: hechizoSelector(el),
+    focusSelector: hechizoSelector(focusEl) || pending,
+    scrollTop: sheet.scrollTop,
+    rowsScrollTop: document.querySelector(".import-rows")?.scrollTop || 0,
+    windowY: window.scrollY,
+    anchorTop: el.getBoundingClientRect().top,
+    selectionStart: focusEl && "selectionStart" in focusEl ? focusEl.selectionStart : null,
+    selectionEnd: focusEl && "selectionEnd" in focusEl ? focusEl.selectionEnd : null,
+  };
+}
+function restoreHechizoView(view) {
+  if (!view) return;
+  const sheet = document.querySelector(".sheet");
+  if (!sheet) return;
+  sheet.scrollTop = view.scrollTop;
+  const rows = document.querySelector(".import-rows");
+  if (rows) rows.scrollTop = view.rowsScrollTop || 0;
+  window.scrollTo(0, view.windowY);
+  const anchor = view.selector ? document.querySelector(view.selector) : null;
+  if (anchor) {
+    // El aviso de ya registrados y los campos que aparecen/desaparecen
+    // cambian la altura: se ancla el control tocado en el mismo sitio.
+    // La lista de filas tiene su propio scroll dentro de la hoja.
+    const delta = anchor.getBoundingClientRect().top - view.anchorTop;
+    if (delta) {
+      if (rows && rows.contains(anchor)) rows.scrollTop += delta;
+      else sheet.scrollTop += delta;
+    }
+  }
+  const focusEl = view.focusSelector ? document.querySelector(view.focusSelector) : null;
+  if (focusEl) {
+    focusEl.focus({ preventScroll: true });
+    if (view.selectionStart != null && "setSelectionRange" in focusEl) {
+      try { focusEl.setSelectionRange(view.selectionStart, view.selectionEnd); } catch { /* campo sin selección */ }
+    }
+  }
+}
+function renderHechizo(view = null) {
   const data = deriveState(month);
   const h = hechizo;
   if (!h) return;
@@ -5277,6 +5332,7 @@ function renderHechizo() {
         <button type="button" class="btn-soft" data-action="hz-reset">Leer otro</button>
       </div>`;
       openSheet("Hechizo lector", "wand", inner);
+      restoreHechizoView(view);
       return;
     }
     inner = `<div class="form">
@@ -5354,6 +5410,7 @@ function renderHechizo() {
     </div>`;
   }
   openSheet("Hechizo lector", "wand", inner);
+  restoreHechizoView(view);
 }
 function applyHechizoPreview(preview, sourceKind) {
   const data = deriveState(month);
@@ -5444,6 +5501,27 @@ async function hechizoReadImage(file) {
 function bindHechizo() {
   const h = hechizo;
   if (!h) return;
+  const sheetEl = document.querySelector(".sheet");
+  if (sheetEl && !sheetEl.dataset.hzFocusBound) {
+    sheetEl.dataset.hzFocusBound = "1";
+    // Al tabular o tocar otro campo, el cambio del campo anterior
+    // redibuja la hoja: se recuerda a dónde iba el foco.
+    sheetEl.addEventListener("keydown", (e) => {
+      if (e.key !== "Tab") return;
+      const focusables = [...sheetEl.querySelectorAll("input:not([type=file]):not([disabled]), select:not([disabled]), button:not([disabled]), textarea:not([disabled])")]
+        .filter((x) => x.offsetParent !== null);
+      const idx = focusables.indexOf(document.activeElement);
+      const target = focusables[idx + (e.shiftKey ? -1 : 1)];
+      if (target) { h.pendingFocusSelector = hechizoSelector(target); h.pendingFocusAt = Date.now(); }
+    }, true);
+    sheetEl.addEventListener("pointerdown", (e) => {
+      const target = e.target.closest?.("input:not([type=file]), select, button, textarea");
+      if (target && target !== document.activeElement) {
+        h.pendingFocusSelector = hechizoSelector(target);
+        h.pendingFocusAt = Date.now();
+      }
+    }, true);
+  }
   const pdfInput = $("#hz-pdf");
   const imageInput = $("#hz-image");
   const cameraInput = $("#hz-camera");
@@ -5489,6 +5567,7 @@ function bindHechizo() {
   if (cameraInput) cameraInput.addEventListener("change", onImage(cameraInput));
   const accountSel = $("#hz-account");
   if (accountSel) accountSel.addEventListener("change", () => {
+    const view = captureHechizoView(accountSel);
     h.accountId = accountSel.value;
     const src = visible("accounts").find((a) => a.id === Number(h.accountId));
     for (const row of h.rows) {
@@ -5512,18 +5591,20 @@ function bindHechizo() {
         refreshReversalPreviewRow(row, Number(h.accountId) || null);
       }
     }
-    renderHechizo();
+    renderHechizo(view);
   });
   const historyChk = $("#hz-history");
   if (historyChk) historyChk.addEventListener("change", () => {
+    const view = captureHechizoView(historyChk);
     h.asHistory = historyChk.checked;
     // Histórico no mueve saldos ni exige fondos: el aviso anterior de
     // "no alcanza" deja de aplicar en cuanto se marca.
     if (h.asHistory) { h.error = ""; clearFundsNotice(); }
-    renderHechizo();
+    renderHechizo(view);
   });
   document.querySelectorAll("[data-afi]").forEach((el) => {
     el.addEventListener("change", () => {
+      const view = captureHechizoView(el);
       const a = h.preview?.afi; if (!a) return;
       if (el.dataset.afi === "date") a.date = el.value;
       else if (el.dataset.afi === "quota") a.quotaValueMicro = Math.round((afiNumber(el.value) || 0) * 1e6);
@@ -5533,11 +5614,12 @@ function bindHechizo() {
       h.preview.periodEnd = a.date; h.preview.closingCents = a.balanceCents;
       h.preview.fundUnitsMicro = a.unitsMicro; h.preview.quotaValueMicro = a.quotaValueMicro;
       h.preview.warning = a.complete ? "" : "Completa fecha, cuota, cuotas y saldo AFI.";
-      renderHechizo();
+      renderHechizo(view);
     });
   });
   document.querySelectorAll("[data-hz]").forEach((el) => {
     el.addEventListener("change", () => {
+      const view = captureHechizoView(el);
       const i = Number(el.dataset.i);
       const row = h.rows[i];
       if (!row) return;
@@ -5588,7 +5670,7 @@ function bindHechizo() {
           ["concept", "amount", "date", "type", "commissionReversed", "linkedMovementId", "currency"].includes(key)) {
         refreshReversalPreviewRow(row, Number(h.accountId) || null);
       }
-      renderHechizo();
+      renderHechizo(view);
     });
   });
 }
@@ -5875,19 +5957,23 @@ document.addEventListener("click", async (e) => {
         announceChange({ count: 1, unit: "cambio", done: res.delta === 0 ? "AFI ya estaba actualizado ✓" : `AFI actualizado · ${fmt(res.balanceCents)}`, doneKey: "afi" });
         render(); break;
       }
-      case "hz-add-row":
+      case "hz-add-row": {
+        const view = captureHechizoView(btn);
         hechizo.rows.push({
           date: data.today, concept: "", amountCents: 0, commissionCents: 0, direction: "debit",
           type: "expense", currency: hechizo.preview?.currency ?? "DOP", categoryId: null, categoryName: "",
           balanceAfterCents: null, reference: "", suggestedToAccountId: null, matchMovementId: null,
           matchLabel: "", isAccumulatedGain: false, toAccountId: null, include: true,
         });
-        renderHechizo();
+        renderHechizo(view);
         break;
-      case "hz-remove-row":
+      }
+      case "hz-remove-row": {
+        const view = captureHechizoView(btn);
         hechizo.rows = hechizo.rows.filter((_, j) => j !== Number(btn.dataset.i));
-        renderHechizo();
+        renderHechizo(view);
         break;
+      }
       case "hz-reset": openHechizo(); break;
       case "hz-confirm": {
         const p = hechizo.preview;
