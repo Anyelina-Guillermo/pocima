@@ -145,8 +145,62 @@ function loadLocal() {
    compra/cargo que estaba como Devolución pasa a Reverso con el mismo
    efecto (vuelve a la cuenta/tarjeta); sin original enlazado conocido.
    Idempotente. */
+/* Original probable de una devolución: mismo cuenta, gasto/cargo cercano
+   en fecha/monto y concepto/código parecido. Solo enlaza con señal clara;
+   sirve para heredar histórico sin inventar. */
+function findRefundOriginal(refund, pool = tables.movements) {
+  const linkedId = refund.linkedMovementId ?? refund.originalMovementId ?? null;
+  if (linkedId != null) {
+    return pool.find((m) => !m._del && m.id === Number(linkedId) && m.id !== refund.id) || null;
+  }
+  const accId = refund.accountId ?? refund.toAccountId ?? null;
+  const tokens = new Set(norm(refund.concept).split(" ").filter((w) =>
+    w.length > 2 && !["purchase","return","returns","refund","devolucion","reembolso","credito","comercio","merchant"].includes(w)));
+  let best = null, bestScore = 0;
+  for (const m of pool) {
+    if (m._del || m.id === refund.id || !["expense","fee"].includes(m.type)) continue;
+    if (accId != null && m.accountId !== accId && m.toAccountId !== accId) continue;
+    if ((m.currency || "DOP") !== (refund.currency || "DOP")) continue;
+    const dayDiff = daysBetween(m.date, refund.date);
+    if (dayDiff < -7 || dayDiff > 365) continue;
+    const amountDiff = Math.abs((m.amountCents || 0) - (refund.amountCents || 0));
+    if (amountDiff > Math.max(5000, (refund.amountCents || 0) * 0.5)) continue;
+    const mTokens = new Set(norm(m.concept).split(" ").filter((w) => w.length > 2));
+    let hits = 0;
+    for (const w of tokens) if (mTokens.has(w)) hits++;
+    const codeHit = [...tokens].some((w) => /\d/.test(w) && mTokens.has(w));
+    if (!codeHit && hits < 1) continue;
+    const score = hits * 100 + (codeHit ? 100 : 0) - Math.min(90, amountDiff / 100) - Math.min(50, Math.abs(dayDiff) / 7);
+    if (score > bestScore) { bestScore = score; best = m; }
+  }
+  return bestScore >= 80 ? best : null;
+}
+function inheritHistoricalFromOriginal(m, original) {
+  if (!original || original.affectsBalance || !m.affectsBalance) return false;
+  m.affectsBalance = 0;
+  return true;
+}
 function migrateRefunds() {
   let changed = 0;
+  // Ya clasificados: si el original es histórico, devolución/reverso
+  // también. Así Entró/Salió (solo no históricos) no queda negativo y
+  // ningún saldo de hoy se mueve por un hecho ya reflejado en apertura.
+  for (const m of tables.movements) {
+    if (m._del || !["refund", "reversal"].includes(m.type)) continue;
+    const original = m.type === "refund" ? findRefundOriginal(m)
+      : tables.movements.find((x) => !x._del && x.id === Number(m.linkedMovementId ?? m.originalMovementId));
+    if (original && m.type === "refund" && (m.linkedMovementId ?? m.originalMovementId) == null) {
+      m.linkedMovementId = original.id;
+      m.originalMovementId = original.id;
+      m.originalType = original.type;
+      markChanged("movements", m);
+      changed++;
+    }
+    if (inheritHistoricalFromOriginal(m, original)) {
+      markChanged("movements", m);
+      changed++;
+    }
+  }
   for (const m of tables.movements) {
     if (m._del || m.type === "reversal") continue;
     const reversalConcept = isReversalConcept(m.concept);
@@ -607,6 +661,10 @@ function deriveState(monthStr) {
     }
     expenseCents += commissionApplies(m.type) ? m.commissionCents : 0;
   }
+  // Devolución/reverso compensan, pero nunca dejan Entró/Salió negativo
+  // (ej. gasto de otro mes o histórico y devolución no histórica).
+  incomeCents = Math.max(0, incomeCents);
+  expenseCents = Math.max(0, expenseCents);
   const currentMonth = today.slice(0, 7);
   const accountsById = new Map(data.accounts.map((a) => [a.id, a]));
   const pending = data.recurrents.filter((r) =>
@@ -823,11 +881,21 @@ function saveMovement(args) {
     }
     values.commissionCents = 0;
     values.thirdParty = 0;
+  } else if (values.type === "refund") {
+    values.commissionReversedCents = 0;
+    const original = findRefundOriginal(values, visible("movements"));
+    values.linkedMovementId = original?.id ?? null;
+    values.originalMovementId = original?.id ?? null;
+    values.originalType = original?.type || "";
+    if (original && !original.affectsBalance) values.historical = true;
   } else {
     values.commissionReversedCents = 0;
     values.linkedMovementId = null;
     values.originalMovementId = null;
     values.originalType = "";
+  }
+  if (values.type === "reversal" && reversalOriginal && !reversalOriginal.affectsBalance) {
+    values.historical = true;
   }
   if (!historicalLoan && !values.accountId && !values.toAccountId) throw new Error("Elige la cuenta.");
   if (["transfer", "card_payment"].includes(values.type) && values.accountId && values.accountId === values.toAccountId) {
@@ -866,9 +934,9 @@ function saveMovement(args) {
   const existing = values.id ? tables.movements.find((m) => m.id === values.id && !m._del) : null;
   if (values.id && !existing) throw new Error("Ese movimiento ya no existe.");
   if (!historicalLoan) assertOriginCovers(values.type, values.amountCents, values.commissionCents, srcAcc, existing || undefined);
-  const { id, clientRef, ...rest } = values;
+  const { id, clientRef, historical: _historical, ...rest } = values;
   if (existing) {
-    const affects = historicalLoan || values.type === "cashback_pending" ? 0
+    const affects = historicalLoan || values.type === "cashback_pending" || values.historical ? 0
       : existing.type === "cashback_pending" && values.type === "cashback" ? 1
       : existing.affectsBalance; // editar un histórico no lo vuelve saldo de hoy
     const oldEffects = accRows
@@ -894,7 +962,7 @@ function saveMovement(args) {
   const row = {
     id: nextId("movements"), ...rest, source: "manual", confirmedBank: 0,
     bankRef: clientRef ? `client:${clientRef}` : "",
-    affectsBalance: historicalLoan || values.type === "cashback_pending" ? 0 : 1,
+    affectsBalance: historicalLoan || values.type === "cashback_pending" || values.historical ? 0 : 1,
     createdAt: new Date().toISOString(), _del: 0,
   };
   tables.movements.push(row);
@@ -2808,12 +2876,13 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
         categoryId: r.categoryId ?? (!r.categoryTouched ? (original?.categoryId ?? null) : null),
         debtId, goalId, concept: r.concept, note: "",
         currency: r.currency ?? currency, source, confirmedBank: 1,
-        bankRef: r.reference || "", affectsBalance: asHistory ? 0 : 1,
+        bankRef: r.reference || "",
+        affectsBalance: asHistory || (original && !original.affectsBalance) ? 0 : 1,
         createdAt: new Date().toISOString(), _del: 0,
       };
       tables.movements.push(row);
       markChanged("movements", row);
-      if (!asHistory) {
+      if (row.affectsBalance) {
         balanceDelta += movementEffect(acc, row);
         if (originalType === "transfer") {
           for (const a of visible("accounts").filter((x) =>
@@ -2915,6 +2984,9 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
       type = r.direction === "credit" ? "income" : "expense";
     }
     const enters = r.direction === "credit" && ["card_payment", "transfer"].includes(type);
+    const refundOriginal = type === "refund"
+      ? findRefundOriginal({ ...r, accountId: acc.id }, visible("movements")) : null;
+    const rowAffectsBalance = asHistory || (refundOriginal && !refundOriginal.affectsBalance) ? 0 : 1;
     const row = {
       id: nextId("movements"), date: r.date, type, amountCents: r.amountCents,
       commissionCents: commissionApplies(type) ? (r.commissionCents || 0) : 0,
@@ -2926,10 +2998,13 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
       interestTaxCents: type === "interest" && isBankInterestAccount(acc) ? (r.withholdingCents || 0) : 0,
       interestTaxBps: type === "interest" && isBankInterestAccount(acc) ? accountTaxBps(acc) : 0,
       categoryId: ["card_payment", "transfer"].includes(type) ? null : r.categoryId,
-      commissionReversedCents: 0, linkedMovementId: null, originalMovementId: null, originalType: "",
+      commissionReversedCents: 0,
+      linkedMovementId: refundOriginal?.id ?? null,
+      originalMovementId: refundOriginal?.id ?? null,
+      originalType: refundOriginal?.type || "",
       debtId: null, goalId: null, concept: r.concept, note: "",
       currency: r.currency ?? currency, source, confirmedBank: 1,
-      bankRef: r.reference || "", affectsBalance: asHistory ? 0 : 1,
+      bankRef: r.reference || "", affectsBalance: rowAffectsBalance,
       createdAt: new Date().toISOString(), _del: 0,
     };
     tables.movements.push(row);
@@ -2937,7 +3012,7 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
     if (source === "image" && !asHistory && type === "expense" && isCreditCard) {
       cashbackPurchases.push({ id: row.id, ...row });
     }
-    if (!asHistory) balanceDelta += movementEffect(acc, row);
+    if (row.affectsBalance) balanceDelta += movementEffect(acc, row);
     inserted++;
   }
   const allIncluded = rows.every((r) => r.include);
@@ -3176,15 +3251,10 @@ function calderoHtml(data) {
     <div class="hero">
       <p class="kicker">${icon("sparkle", 18)} Te queda</p>
       <p class="left ${s.leftCents < 0 ? "neg" : ""}">${fmt(s.leftCents)}</p>
-      <p class="small dim" style="margin-top:.5rem">${month === currentMonth
-        ? (s.pendingCount > 0
-          ? `Líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} de este mes (${fmt(s.pendingCents)})`
-          : "Líquido · sin compromisos este mes")
-        : (s.pendingCount > 0
-          ? `Hoy: líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} de ${monthNameOnly(currentMonth)} (${fmt(s.pendingCents)})`
-          : `Hoy: líquido · sin compromisos de ${monthNameOnly(currentMonth)}`)}</p>
+      ${s.pendingCount > 0 ? `<p class="small dim" style="margin-top:.5rem">${month === currentMonth
+        ? `Líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} de este mes (${fmt(s.pendingCents)})`
+        : `Hoy: líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} de ${monthNameOnly(currentMonth)} (${fmt(s.pendingCents)})`}</p>` : ""}
       ${month > currentMonth && (s.projectedPendingCount > 0 || s.projectedIncomeCount > 0) ? `<p class="small dim">Proyección ${monthNameOnly(month)}:${s.projectedIncomeCount > 0 ? ` entra ${fmt(s.projectedIncomeCents)} ·` : ""}${s.projectedPendingCount > 0 ? ` compromisos ${fmt(s.projectedPendingCents)} ·` : ""} sin restar hoy</p>` : ""}
-      ${month < currentMonth ? `<p class="small dim">Saldos de hoy · Entró/Salió de ${monthNameOnly(month)}</p>` : ""}
       <div class="flow-grid">
         <button type="button" class="flow in" data-action="goto" data-tab="movimientos">
           <span class="lbl green">${icon("income", 20)} Entró</span><span class="amt green">${fmt(s.incomeCents)}</span>
