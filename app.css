@@ -430,3 +430,32 @@ input::placeholder,textarea::placeholder{color:var(--dim);opacity:.45}
 .card>div>*:first-child,.cat>div>*:first-child{min-width:0;flex:1 1 auto}
 .card>div>*:last-child,.cat>div>*:last-child{flex:none}
 .card h3,.cat .bold{overflow-wrap:anywhere;min-width:0}
+
+/* Aprovechar espacios: sin huecos muertos ni padding excesivo.
+   Solo densidad/alineación; diseño, iconos y fuente intactos. */
+main{padding-bottom:calc(5.75rem + env(safe-area-inset-bottom))}
+.hero{padding:1.25rem}
+.flow-grid{margin-top:1rem}
+.flow{padding:.875rem 1rem}
+.mini-grid{margin-top:.75rem}
+.mini{display:flex;flex-direction:column;justify-content:center;padding:.625rem .375rem}
+.cards,.grid-gap{align-items:start}
+button.card{display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start}
+.card{padding:1.125rem}
+.cat{padding:.875rem 1rem}
+.section-head{margin:1.25rem 0 .5rem}
+@media(min-width:640px){
+  .flow{display:flex;align-items:center;justify-content:space-between;gap:.75rem}
+  .flow .amt{text-align:right}
+  .grid-gap:not(:has(.mov-list)){grid-template-columns:repeat(2,minmax(0,1fr))}
+  .card .grid-gap{grid-template-columns:minmax(0,1fr)}
+  #login-form{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #login-form .auth-actions,#login-form .tiny{grid-column:1/-1}
+}
+@media(min-width:1024px){
+  .grid-gap:not(:has(.mov-list)){grid-template-columns:repeat(3,minmax(0,1fr))}
+  .card .grid-gap{grid-template-columns:minmax(0,1fr)}
+  .cards>.span2{grid-column:1/-1}
+  .grid-gap>.card.dragon{grid-column:1/-1}
+}
+@media(max-width:380px){.hero{padding:1rem}.card{padding:1rem}.flow{padding:.75rem}}
