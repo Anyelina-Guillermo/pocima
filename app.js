@@ -59,12 +59,15 @@ const TYPE_LABEL = {
   income: "Ingreso", expense: "Gasto", transfer: "Transferencia", card_payment: "Pago de tarjeta",
   loan_received: "Préstamo recibido", loan_payment: "Pago de préstamo", interest: "Interés",
   fee: "Comisión/cargo", cashback: "Cashback aplicado", cashback_pending: "Cashback pendiente",
-  refund: "Devolución",
+  refund: "Devolución", reversal: "Reverso",
 };
 /* Devolución general (no solo Qik): el lector la reconoce en cualquier
-   banco/tarjeta/cuenta por estas palabras, en PDF, imagen, captura o foto. */
-const REFUND_RE = /(purchase returns?|refund|devolucion|reembolso|credito (?:del )?comercio|merchant credit|return credit|reverso de compra|anulacion de compra|credito por compra)/;
+   banco/tarjeta/cuenta por estas palabras, en PDF, imagen, captura o foto.
+   Reverso es OTRO tipo: deshace un movimiento original concreto. */
+const REFUND_RE = /(purchase returns?|refund|devolucion|reembolso|credito (?:del )?comercio|merchant credit|return credit)/;
 const isRefundConcept = (concept) => REFUND_RE.test(norm(concept));
+const REVERSAL_RE = /(reverso|reversion|reversal|anulacion|cancelacion (?:de )?(?:cargo|transferencia|pago|compra)|(?:cargo|transferencia|pago|compra) anulad[oa]|anulado|anulada)/;
+const isReversalConcept = (concept) => REVERSAL_RE.test(norm(concept));
 const KIND_LABEL = {
   cash: "Efectivo", savings: "Ahorro", checking: "Corriente", credit: "Tarjeta de crédito",
   investment: "Inversión", blocked: "Bloqueado",
@@ -94,7 +97,7 @@ function goalIcon(g) {
   return "meta";
 }
 function movementIcon(type) {
-  if (type === "refund") return "swap";
+  if (type === "refund" || type === "reversal") return "swap";
   return window.PocimaIcons.movementIconName(type);
 }
 
@@ -135,31 +138,60 @@ function loadLocal() {
   } catch { queue = []; }
   migrateRefunds();
 }
-/* Migra devoluciones viejas mal clasificadas (ej. "Purchase Returns"
-   como Pago de tarjeta) a tipo Devolución, sin cambiar monto, fecha ni
+/* Migra devoluciones/reversos viejos mal clasificados (ej. "Purchase
+   Returns" como Pago de tarjeta) a su tipo, sin cambiar monto, fecha ni
    affectsBalance: si era historial, ningún saldo de hoy se mueve; si
-   afectaba, el efecto en la tarjeta es el mismo (−deuda). Idempotente. */
+   afectaba, el efecto en la tarjeta es el mismo (-deuda). Un reverso de
+   compra/cargo que estaba como Devolución pasa a Reverso con el mismo
+   efecto (vuelve a la cuenta/tarjeta); sin original enlazado conocido.
+   Idempotente. */
 function migrateRefunds() {
   let changed = 0;
   for (const m of tables.movements) {
-    if (m._del || m.type === "refund") continue;
+    if (m._del || m.type === "reversal") continue;
+    const reversalConcept = isReversalConcept(m.concept);
+    if (reversalConcept && m.type === "refund") {
+      m.type = "reversal";
+      m.linkedMovementId = m.linkedMovementId ?? null;
+      m.originalMovementId = m.originalMovementId ?? m.linkedMovementId;
+      m.originalType = m.originalType || "";
+      m.commissionReversedCents = m.commissionReversedCents || 0;
+      m.commissionCents = 0;
+      markChanged("movements", m);
+      changed++;
+      continue;
+    }
+    if (m.type === "refund") continue;
     if (!["card_payment", "income"].includes(m.type)) continue;
-    if (!isRefundConcept(m.concept)) continue;
+    // Reverso de pago/transferencia como pago NO se migra a ciegas: su
+    // efecto es el contrario y necesita el original (lector/manual).
+    if (reversalConcept && !/(compra|cargo)/.test(norm(m.concept))) continue;
+    if (!reversalConcept && !isRefundConcept(m.concept)) continue;
     const dest = tables.accounts.find((a) => a.id === m.toAccountId && !a._del);
     const src = tables.accounts.find((a) => a.id === m.accountId && !a._del);
     // La devolución entra a la tarjeta/cuenta destino si venía como pago,
     // o a su propia cuenta si venía como ingreso.
     const target = (m.type === "card_payment" && dest) ? dest : (src || dest);
     if (!target) continue;
-    m.type = "refund";
+    m.type = reversalConcept ? "reversal" : "refund";
     m.accountId = target.id;
     m.toAccountId = null;
     m.commissionCents = 0;
-    const cat = tables.categories.find((c) => c.id === m.categoryId && !c._del);
-    if (!cat || cat.kind !== "expense") {
-      const wanted = suggestCategoryName(m.concept, "refund", "credit");
-      const found = wanted ? tables.categories.find((c) => !c._del && norm(c.name) === norm(wanted) && c.kind === "expense") : null;
-      m.categoryId = found?.id ?? null;
+    if (reversalConcept) {
+      m.linkedMovementId = m.linkedMovementId ?? null;
+      m.originalMovementId = m.originalMovementId ?? m.linkedMovementId;
+      m.originalType = m.originalType || "";
+      m.commissionReversedCents = m.commissionReversedCents || 0;
+      // Categoría del original o Sin categoría: sin original, no se inventa.
+      const cat0 = tables.categories.find((c) => c.id === m.categoryId && !c._del);
+      if (!cat0) m.categoryId = null;
+    } else {
+      const cat = tables.categories.find((c) => c.id === m.categoryId && !c._del);
+      if (!cat || cat.kind !== "expense") {
+        const wanted = suggestCategoryName(m.concept, "refund", "credit");
+        const found = wanted ? tables.categories.find((c) => !c._del && norm(c.name) === norm(wanted) && c.kind === "expense") : null;
+        m.categoryId = found?.id ?? null;
+      }
     }
     markChanged("movements", m);
     changed++;
@@ -316,6 +348,81 @@ function setNotice(msg, kind = "ok") {
 }
 
 /* ---------- Cálculos (mismas reglas que la app de Muse) ---------- */
+/* Reverso: amountCents = total que vuelve (o que sale si revierte un
+   ingreso); commissionReversedCents = porción de ese total que es
+   comisión devuelta, SOLO si el documento/manual lo dice. Principal =
+   total − comisión devuelta. Comisión sola: total = comisión devuelta,
+   principal 0. Nunca se inventa comisión en tercero. */
+function reversalPrincipalCents(m) {
+  return Math.max(0, (m.amountCents || 0) - (m.commissionReversedCents || 0));
+}
+function isReversalCreditBack(m) {
+  // Revierte gasto/cargo/transferencia/pago (o desconocido): vuelve.
+  // Revierte ingreso/interés/préstamo recibido/cashback/devolución: sale.
+  return !["income", "interest", "loan_received", "cashback", "refund"].includes(m.originalType || "");
+}
+function reversalIsThirdParty(m) {
+  return (m.originalType || "") === "transfer" && !m.toAccountId && !m.goalId;
+}
+/* Cuánto compensa en Salió (positivo = resta de Salió). Pago de tarjeta,
+   pago de préstamo y mover entre cuentas no eran Salió: solo su comisión. */
+function reversalExpenseCompensationCents(m) {
+  const t = m.originalType || "";
+  if (t === "refund") return -(m.amountCents || 0); // deshace la compensación
+  if (["income", "interest", "loan_received", "cashback"].includes(t)) return 0;
+  if (t === "card_payment" || t === "loan_payment") return m.commissionReversedCents || 0;
+  if (t === "transfer") return reversalIsThirdParty(m) ? (m.amountCents || 0) : (m.commissionReversedCents || 0);
+  return m.amountCents || 0; // gasto, comisión/cargo o desconocido
+}
+function reversalIncomeCompensationCents(m) {
+  return ["income", "interest"].includes(m.originalType || "") ? (m.amountCents || 0) : 0;
+}
+/* Neto del día en el Libro: el contrario del aporte del original. */
+function reversalDailyNetCents(m) {
+  const t = m.originalType || "";
+  if (["income", "interest", "loan_received", "cashback", "refund"].includes(t)) return -(m.amountCents || 0);
+  if (t === "card_payment") return m.commissionReversedCents || 0;
+  if (t === "transfer" && !reversalIsThirdParty(m)) return m.commissionReversedCents || 0;
+  return m.amountCents || 0;
+}
+function reversalDirectionForAccount(m, accId) {
+  const t = m.originalType || "";
+  if (["transfer", "card_payment", "loan_payment"].includes(t)) {
+    if (m.accountId === accId) return "credit"; // vuelve al origen
+    if (m.toAccountId === accId) return "debit"; // sale del destino / sube deuda
+    return null;
+  }
+  if (m.accountId !== accId) return null;
+  return isReversalCreditBack(m) ? "credit" : "debit";
+}
+/* Tope: un original no se revierte por encima de principal + comisión.
+   Lanza si se pasa; el llamador decide si es Revisar o error duro. */
+function reversalCapError(original, amountCents, commissionReversedCents, excludeId) {
+  if (!original) return "";
+  const commRev = commissionReversedCents || 0;
+  const principal = Math.max(0, (amountCents || 0) - commRev);
+  let usedPrincipal = 0, usedComm = 0;
+  for (const m of visible("movements")) {
+    if (m.type !== "reversal" || m.id === excludeId) continue;
+    if ((m.linkedMovementId ?? m.originalMovementId) !== original.id) continue;
+    usedPrincipal += reversalPrincipalCents(m);
+    usedComm += m.commissionReversedCents || 0;
+  }
+  if (original.type === "fee") {
+    // El original ES la comisión: todo el reverso es comisión devuelta.
+    if (usedComm + usedPrincipal + amountCents > original.amountCents) {
+      return "Ese cargo ya se revirtió por completo.";
+    }
+    return "";
+  }
+  if (usedPrincipal + principal > original.amountCents) {
+    return "Ese original ya se revirtió por su monto.";
+  }
+  if (usedComm + commRev > (original.commissionCents || 0)) {
+    return "Esa comisión ya se revirtió o el original no tenía comisión.";
+  }
+  return "";
+}
 function movementEffect(acc, m) {
   if (!m.affectsBalance || m.type === "cashback_pending" || m.currency !== acc.currency) return 0;
   const isSrc = m.accountId === acc.id;
@@ -337,6 +444,27 @@ function movementEffect(acc, m) {
       // Devolución: en tarjeta baja deuda (y sube disponible); en cuenta
       // o efectivo entra a esa cuenta. Nunca es ingreso ordinario.
       return isSrc ? (credit ? -m.amountCents : m.amountCents) : 0;
+    case "reversal": {
+      // Deshace SOLO lo revertido, sin incoherencia:
+      // - compra/gasto tarjeta: baja deuda; gasto cuenta: entra.
+      // - transferencia tercero: principal (+comisión solo si se
+      //   devolvió) vuelve al origen; sin comisión inventada.
+      // - pago tarjeta/préstamo o mover: vuelve al origen y el destino
+      //   pierde solo el principal (la comisión nunca entró ahí).
+      // - comisión sola: principal 0, entra/baja deuda solo la comisión.
+      const total = m.amountCents || 0;
+      const principal = reversalPrincipalCents(m);
+      const t = m.originalType || "";
+      if (["transfer", "card_payment", "loan_payment"].includes(t)) {
+        let delta = 0;
+        if (isSrc) delta += credit ? -total : total;
+        if (isDst) delta += credit ? principal : -principal;
+        return delta;
+      }
+      if (!isSrc) return 0;
+      const back = isReversalCreditBack(m);
+      return credit ? (back ? -total : total) : (back ? total : -total);
+    }
     default: return 0;
   }
 }
@@ -472,6 +600,11 @@ function deriveState(monthStr) {
     if (m.type === "income" || m.type === "interest") incomeCents += m.amountCents;
     if (m.type === "expense" || m.type === "fee" || isThirdPartyTransfer(m)) expenseCents += m.amountCents;
     if (m.type === "refund") expenseCents -= m.amountCents; // compensa el gasto, no es Entró
+    if (m.type === "reversal") {
+      // Como la devolución: compensa, nunca es ingreso/gasto ordinario.
+      incomeCents -= reversalIncomeCompensationCents(m);
+      expenseCents -= reversalExpenseCompensationCents(m);
+    }
     expenseCents += commissionApplies(m.type) ? m.commissionCents : 0;
   }
   const currentMonth = today.slice(0, 7);
@@ -509,6 +642,13 @@ function deriveState(monthStr) {
         bal -= m.amountCents;
         if (historical) historicalPaymentsCents += m.amountCents;
       }
+      if (m.type === "reversal" && m.originalType === "loan_payment") {
+        bal += reversalPrincipalCents(m); // vuelve a deberse lo revertido
+        if (historical) historicalPaymentsCents -= reversalPrincipalCents(m);
+      }
+      if (m.type === "reversal" && m.originalType === "loan_received") {
+        bal -= reversalPrincipalCents(m);
+      }
     }
     // El monto actual (openingCents) manda en activos: un balanceCents
     // ausente/cero de registros viejos nunca convierte un activo en saldado.
@@ -523,6 +663,8 @@ function deriveState(monthStr) {
     else {
       for (const m of data.movements) {
         if (m.affectsBalance && m.goalId === g.id && (m.type === "transfer" || m.type === "income")) current += m.amountCents;
+        if (m.affectsBalance && m.goalId === g.id && m.type === "reversal" &&
+            ["transfer", "income"].includes(m.originalType || "")) current -= reversalPrincipalCents(m);
       }
     }
     return { ...g, currentCents: g.accountId != null ? current : g.currentCents, currentComputedCents: current };
@@ -594,7 +736,10 @@ function syncCashbackPending(purchase) {
   }
   const cat = tables.categories.find((c) => c.id === purchase.categoryId && !c._del);
   const rate = cashbackRateBps(acc, purchase.concept, cat?.name || "");
-  const estimate = Math.round((purchase.amountCents * rate) / 10000);
+  const reversedPrincipal = visible("movements")
+    .filter((m) => m.type === "reversal" && (m.linkedMovementId ?? m.originalMovementId) === purchase.id)
+    .reduce((sum, m) => sum + reversalPrincipalCents(m), 0);
+  const estimate = Math.round((Math.max(0, purchase.amountCents - reversedPrincipal) * rate) / 10000);
   if (estimate <= 0) {
     if (existing) { existing._del = 1; existing.deletedAt = new Date().toISOString(); markChanged("movements", existing); }
     return;
@@ -638,6 +783,51 @@ function saveMovement(args) {
   if (historicalLoan) {
     values.accountId = null; values.toAccountId = null; values.commissionCents = 0;
     values.currency = values.currency || "DOP";
+  }
+  let reversalOriginal = null;
+  if (values.type === "reversal") {
+    values.commissionReversedCents = values.commissionReversedCents || 0;
+    if (values.commissionReversedCents < 0 || values.commissionReversedCents > values.amountCents) {
+      throw new Error("La comisión revertida va incluida en el monto: no puede pasarlo.");
+    }
+    const linkedId = values.linkedMovementId ?? values.originalMovementId ?? null;
+    if (linkedId != null) {
+      reversalOriginal = visible("movements").find((m) => m.id === Number(linkedId));
+      if (!reversalOriginal || ["reversal", "cashback_pending"].includes(reversalOriginal.type) ||
+          reversalOriginal.id === values.id) {
+        throw new Error("Elige el movimiento original del reverso.");
+      }
+      if (reversalOriginal.type === "fee") values.commissionReversedCents = values.amountCents;
+      const capError = reversalCapError(reversalOriginal, values.amountCents,
+        values.commissionReversedCents, values.id);
+      if (capError) throw new Error(capError);
+      values.linkedMovementId = reversalOriginal.id;
+      values.originalMovementId = reversalOriginal.id;
+      values.originalType = reversalOriginal.type;
+      values.accountId = reversalOriginal.accountId ?? null;
+      values.toAccountId = ["transfer", "card_payment", "loan_payment"].includes(reversalOriginal.type)
+        ? (reversalOriginal.toAccountId ?? null) : null;
+      values.debtId = reversalOriginal.debtId ?? values.debtId ?? null;
+      values.goalId = reversalOriginal.goalId ?? values.goalId ?? null;
+      if (values.categoryId == null) values.categoryId = reversalOriginal.categoryId ?? null;
+      values.currency = reversalOriginal.currency;
+    } else {
+      values.linkedMovementId = null;
+      values.originalMovementId = null;
+      values.originalType = values.originalType || "";
+      if (!["transfer", "card_payment", "loan_payment"].includes(values.originalType)) {
+        values.toAccountId = null;
+      }
+      values.debtId = values.debtId ?? null;
+      values.goalId = values.goalId ?? null;
+    }
+    values.commissionCents = 0;
+    values.thirdParty = 0;
+  } else {
+    values.commissionReversedCents = 0;
+    values.linkedMovementId = null;
+    values.originalMovementId = null;
+    values.originalType = "";
   }
   if (!historicalLoan && !values.accountId && !values.toAccountId) throw new Error("Elige la cuenta.");
   if (["transfer", "card_payment"].includes(values.type) && values.accountId && values.accountId === values.toAccountId) {
@@ -684,13 +874,21 @@ function saveMovement(args) {
     const oldEffects = accRows
       .filter((a) => a.id === existing.accountId || a.id === existing.toAccountId)
       .map((acc) => [acc.id, -movementEffect(acc, existing)]);
+    const prevLinkedId = existing.linkedMovementId ?? existing.originalMovementId ?? null;
     Object.assign(existing, rest, { affectsBalance: affects });
     markChanged("movements", existing);
-    for (const [accId, eff] of oldEffects) adjustFundUnits(accId, eff, existing.type);
+    const fundType = existing.type === "reversal" && existing.originalType === "transfer"
+      ? "transfer" : existing.type;
+    for (const [accId, eff] of oldEffects) adjustFundUnits(accId, eff, fundType);
     for (const acc of [srcAcc, dstAcc].filter(Boolean)) {
-      adjustFundUnits(acc.id, movementEffect(acc, existing), existing.type);
+      adjustFundUnits(acc.id, movementEffect(acc, existing), fundType);
     }
     syncCashbackPending({ id: existing.id, ...existing });
+    if (reversalOriginal) syncCashbackPending(reversalOriginal);
+    if (prevLinkedId && prevLinkedId !== reversalOriginal?.id) {
+      const prev = visible("movements").find((m) => m.id === prevLinkedId);
+      if (prev) syncCashbackPending(prev);
+    }
     return existing.id;
   }
   const row = {
@@ -701,10 +899,12 @@ function saveMovement(args) {
   };
   tables.movements.push(row);
   markChanged("movements", row);
+  const fundType = row.type === "reversal" && row.originalType === "transfer" ? "transfer" : row.type;
   for (const acc of [srcAcc, dstAcc].filter(Boolean)) {
-    adjustFundUnits(acc.id, movementEffect(acc, row), row.type);
+    adjustFundUnits(acc.id, movementEffect(acc, row), fundType);
   }
   syncCashbackPending({ id: row.id, ...row });
+  if (reversalOriginal) syncCashbackPending(reversalOriginal);
   return row.id;
 }
 
@@ -716,11 +916,28 @@ function deleteRow(table, id) {
   if (table === "movements") {
     const pending = tables.movements.find((m) => !m._del && m.bankRef === `cashback-for:${id}` && m.type === "cashback_pending");
     if (pending) { pending._del = 1; pending.deletedAt = new Date().toISOString(); markChanged("movements", pending); }
+    const linkedOriginalId = row.type === "reversal"
+      ? (row.linkedMovementId ?? row.originalMovementId ?? null) : null;
     row._del = 1;
     row.deletedAt = new Date().toISOString();
     markChanged("movements", row);
+    const fundType = row.type === "reversal" && row.originalType === "transfer" ? "transfer" : row.type;
     for (const acc of accRows.filter((a) => a.id === row.accountId || a.id === row.toAccountId)) {
-      adjustFundUnits(acc.id, -movementEffect(acc, row), row.type);
+      adjustFundUnits(acc.id, -movementEffect(acc, row), fundType);
+    }
+    // Reversos de este original: quedan con su efecto (originalType y
+    // cuentas guardados), solo se suelta el enlace.
+    for (const m of tables.movements) {
+      if (!m._del && m.type === "reversal" &&
+          (m.linkedMovementId ?? m.originalMovementId) === id) {
+        m.linkedMovementId = null;
+        m.originalMovementId = null;
+        markChanged("movements", m);
+      }
+    }
+    if (linkedOriginalId) {
+      const original = visible("movements").find((m) => m.id === linkedOriginalId);
+      if (original) syncCashbackPending(original);
     }
   } else {
     // Desenlazar lo que apuntaba a esta fila, sin borrar movimientos.
@@ -938,6 +1155,8 @@ function saveDebt(args) {
       if (m.debtId !== id) continue;
       if (m.type === "loan_received") delta += m.amountCents;
       if (m.type === "loan_payment") delta -= m.amountCents;
+      if (m.type === "reversal" && m.originalType === "loan_payment") delta += reversalPrincipalCents(m);
+      if (m.type === "reversal" && m.originalType === "loan_received") delta -= reversalPrincipalCents(m);
     }
     values.openingCents = values.status === "settled" ? 0 : values.openingCents - delta;
     Object.assign(row, values);
@@ -1420,11 +1639,12 @@ window.PocimaSync = {
    necesita red la primera vez (librerías CDN), luego quedan en caché. */
 function classifyRow(concept, direction, statementKind, modelType) {
   const c = norm(concept);
+  if (isReversalConcept(concept)) return "reversal";
   if (isRefundConcept(concept)) return "refund";
   if (/(comision|cargo por|mantenimiento|anualidad|impuesto|itbis|dgii|interes.*financiamiento|mora)/.test(c) && direction === "debit") return "fee";
   if (statementKind === "credit_card") {
     if (direction === "credit" && /(cashback|cash back|recompensa)/.test(c)) return "cashback";
-    if (direction === "credit" && /(reverso|ajuste a favor)/.test(c)) return "income";
+    if (direction === "credit" && /ajuste a favor/.test(c)) return "income";
     if (direction === "credit") return "card_payment";
     return "expense";
   }
@@ -1444,6 +1664,7 @@ function suggestCategoryName(concept, type, direction) {
   if (type === "fee") return "Comisiones";
   if (type === "interest") return "Intereses";
   if (type === "cashback" || type === "cashback_pending") return "Cashback/recompensas";
+  if (type === "reversal") return ""; // categoría del original o Sin categoría
   if (["transfer", "card_payment", "loan_received", "loan_payment"].includes(type)) return "";
   const rules = [
     ["Salario", /(salario|sueldo|nomina|pago de nomina|empleador)/],
@@ -1496,6 +1717,21 @@ function labeledText(raw, labels) {
 function extractReference(raw) {
   const m = raw.match(/(?:referencia|ref\.?|no\.?\s*(?:de\s*)?(?:transaccion|operacion|confirmacion)|confirmacion|autorizacion)\s*:?\s*#?\s*([A-Za-z0-9-]{4,40})/i);
   return m ? m[1] : "";
+}
+function extractOriginalReference(raw) {
+  const m = String(raw || "").match(/(?:referencia|ref\.?|transacci[oó]n|operaci[oó]n|compra|cargo)\s+original\s*:?\s*#?\s*([A-Za-z0-9-]{4,40})/i) ||
+    String(raw || "").match(/original\s+(?:referencia|ref\.?)\s*:?\s*#?\s*([A-Za-z0-9-]{4,40})/i);
+  return m ? m[1] : "";
+}
+function extractOriginalDate(raw, yearGuess) {
+  const m = String(raw || "").match(/fecha\s+original\s*:?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[\/.\-]\d{1,2}(?:[\/.\-]\d{2,4})?)/i);
+  if (!m) return "";
+  const tok = m[1];
+  if (/^\d{4}-/.test(tok)) return isValidDate(tok) ? tok : "";
+  const parts = tok.split(/[\/.\-]/).map(Number);
+  const yy = parts[2] ? (String(parts[2]).length === 2 ? 2000 + parts[2] : parts[2]) : yearGuess;
+  const d = `${yy}-${String(parts[1]).padStart(2, "0")}-${String(parts[0]).padStart(2, "0")}`;
+  return isValidDate(d) ? d : "";
 }
 function extractDocumentDate(raw, yearGuess) {
   const labeled = raw.match(/(?:fecha(?:\s+de\s+(?:transaccion|pago|operacion))?|dia)\s*:?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[\/.\-]\d{1,2}(?:[\/.\-]\d{2,4})?|\d{1,2}\s+(?:ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*(?:\s+(?:de\s+)?\d{4})?)/i);
@@ -1777,8 +2013,22 @@ function parseAfiStatement(text) {
   };
 }
 function coherentRow(row) {
-  if (isRefundConcept(row.concept) && row.type !== "cashback") row.type = "refund";
+  if (isReversalConcept(row.concept) && row.type !== "cashback") row.type = "reversal";
+  else if (isRefundConcept(row.concept) && row.type !== "cashback") row.type = "refund";
   if (row.type === "refund") row.direction = "credit";
+  if (row.type === "reversal") {
+    // La dirección la manda el documento/original, no se fuerza crédito:
+    // revertir un ingreso sale; revertir un cargo entra.
+    row.commissionCents = 0;
+    row.commissionReversedCents = row.commissionReversedCents || 0;
+    row.linkedMovementId = row.linkedMovementId ?? row.originalMovementId ?? null;
+    row.originalMovementId = row.originalMovementId ?? row.linkedMovementId;
+    row.originalType = row.originalType || "";
+    row.originalReference = row.originalReference || "";
+    row.originalDate = row.originalDate || "";
+  } else {
+    row.commissionReversedCents = 0;
+  }
   if (row.direction === "credit" && row.type === "expense") row.type = "income";
   if (row.direction === "debit" && row.type === "income") row.type = "expense";
   if (row.type === "income") row.direction = "credit";
@@ -1858,17 +2108,36 @@ function parseStatementText(text, sourceKind) {
     if (!concept || /^(balance|saldo|total|subtotal|pago minimo|pago total|disponible|limite)/i.test(concept)) continue;
     const tail = rest.slice(conceptEnd);
     const cNorm = norm(concept);
+    const reversalRow = isReversalConcept(concept);
     let direction = "debit";
     if (/\bDR\b/i.test(tail)) direction = "debit";
-    else if (/\bCR\b/i.test(tail) || /(cashback|recompensa|transferencia recibida|deposito recibido|abono recibido|credito a favor|interes acreditado|ganancia|rendimiento|salario|sueldo|nomina|devolucion|reembolso|refund|purchase returns?|reverso)/.test(cNorm)) {
+    else if (/\bCR\b/i.test(tail) || /(cashback|recompensa|transferencia recibida|deposito recibido|abono recibido|credito a favor|interes acreditado|ganancia|rendimiento|salario|sueldo|nomina|devolucion|reembolso|refund|purchase returns?)/.test(cNorm)) {
       direction = "credit";
     }
+    if (reversalRow && !/\b(DR|CR)\b/i.test(tail)) {
+      // Reverso de cargo/compra/transferencia/pago: vuelve (crédito).
+      // Reverso de depósito/ingreso: sale (débito). En el estado de la
+      // tarjeta, revertir un pago sube la deuda (débito en la tarjeta).
+      direction = /(deposito|ingreso|salario|sueldo|nomina|abono recibido|transferencia recibida)/.test(cNorm) &&
+          !/(cargo|compra|transferencia enviada|pago)/.test(cNorm) ? "debit"
+        : statementKind === "credit_card" && /(pago|abono)/.test(cNorm) &&
+          !/(compra|cargo|comision)/.test(cNorm) ? "debit"
+        : "credit";
+    }
     // En tarjeta, pago/abono baja deuda; en cuenta, pago de servicio/tarjeta/préstamo sale.
-    if (statementKind === "credit_card" && /(pago|abono)/.test(cNorm)) direction = "credit";
+    if (!reversalRow && statementKind === "credit_card" && /(pago|abono)/.test(cNorm)) direction = "credit";
     const modelType = direction === "credit" ? "income" : "expense";
     const type = classifyRow(concept, direction, statementKind, modelType);
+    // Comisión sola: el concepto dice reverso de comisión y nada más.
+    const commissionOnly = type === "reversal" && /comision/.test(cNorm) &&
+      !/(transferencia|pago|compra|cargo|prestamo)/.test(cNorm.replace(/comision/g, ""));
     rows.push({
       date, concept, amountCents, commissionCents: 0, commissionSource: "", direction, type,
+      commissionReversedCents: commissionOnly ? amountCents : 0,
+      commissionMentioned: type === "reversal" && /comision/.test(cNorm) ? 1 : 0,
+      linkedMovementId: null, originalMovementId: null, originalType: "",
+      originalReference: extractOriginalReference(line),
+      originalDate: extractOriginalDate(line, yearGuess),
       currency: /US\$/i.test(line) ? "USD" : currency,
       categoryId: null, categoryName: suggestCategoryName(concept, type, direction), balanceAfterCents,
       reference: extractReference(line), suggestedToAccountId: null, matchMovementId: null, matchLabel: "",
@@ -1890,10 +2159,46 @@ function parseStatementText(text, sourceKind) {
   const isTransferDoc = /(comprobante de transferencia|transferencia (?:realizada|exitosa|enviada)|pago al instante|lbtr)/.test(flat);
   const isCardPaymentDoc = /(pago de tarjeta|pago a tarjeta|pago tarjeta de credito)/.test(flat);
   const isRefundDoc = REFUND_RE.test(flat);
+  const isReversalDoc = REVERSAL_RE.test(flat);
   const grossInterest = labeledMoney(raw, ["inter[eé]s(?:es)? bruto", "inter[eé]s generado"]);
   const dgiiWithholding = labeledMoney(raw, ["retenci[oó]n(?:\\s+dgii)?", "impuesto dgii"]);
   const netInterest = labeledMoney(raw, ["inter[eé]s(?:es)? neto", "inter[eé]s acreditado", "inter[eé]s pagado"]);
-  if (!rows.length && (isTransferDoc || isCardPaymentDoc)) {
+  if (!rows.length && isReversalDoc) {
+    const commRevDoc = labeledMoney(raw, [
+      "comisi[oó]n reversada", "comisi[oó]n devuelta", "comisi[oó]n anulada",
+      "comisi[oó]n revertida", "reverso de comisi[oó]n", "anulaci[oó]n de comisi[oó]n",
+    ]);
+    const commissionOnlyDoc = /(reverso|anulacion|cancelacion) (?:de )?(?:la )?comision/.test(flat) &&
+      !/(transferencia|pago de tarjeta|compra|cargo|prestamo)/.test(flat);
+    let amount = labeledTotal || labeledAmount || commRevDoc;
+    let commissionReversedCents = commRevDoc || 0;
+    if (amount && commissionOnlyDoc && !commRevDoc) commissionReversedCents = amount;
+    if (amount && commRevDoc && !labeledTotal && labeledAmount && commRevDoc < labeledAmount) {
+      amount = labeledAmount + commRevDoc; // principal + comisión devuelta
+    }
+    if (amount > 0) {
+      const merchant = labeledText(raw, ["comercio", "establecimiento", "negocio"]);
+      const who = merchant || destinationName;
+      const concept = (commissionOnlyDoc ? "Reverso comisión"
+        : `Reverso${who ? ` ${who}` : ""}`).slice(0, 160);
+      const direction = /(reverso|anulacion|cancelacion) (?:de )?(?:deposito|ingreso|salario|nomina|abono recibido)/.test(flat)
+        ? "debit" : "credit";
+      rows.push({
+        date: docDate, concept, amountCents: amount, commissionCents: 0, commissionSource: "",
+        commissionReversedCents,
+        commissionMentioned: /comision/.test(flat) ? 1 : 0,
+        linkedMovementId: null, originalMovementId: null, originalType: "",
+        originalReference: extractOriginalReference(raw),
+        originalDate: extractOriginalDate(raw, yearGuess),
+        direction, type: "reversal", currency, categoryId: null, categoryName: "",
+        balanceAfterCents: closingCents, reference: docReference, suggestedToAccountId: null,
+        matchMovementId: null, matchLabel: "", destinationName: who,
+        destinationBank, destinationLast4: destLast4, originName,
+        totalCents: labeledTotal, isAccumulatedGain: false,
+      });
+    }
+  }
+  if (!rows.length && !isReversalDoc && (isTransferDoc || isCardPaymentDoc)) {
     const principal = labeledAmount || (labeledTotal != null && realCommission != null ? labeledTotal - realCommission : labeledTotal);
     if (principal > 0) {
       const type = isCardPaymentDoc ? "card_payment" : "transfer";
@@ -1925,7 +2230,7 @@ function parseStatementText(text, sourceKind) {
       });
     }
   }
-  if (!rows.length && isRefundDoc) {
+  if (!rows.length && !isReversalDoc && isRefundDoc) {
     const total = labeledTotal || labeledAmount;
     if (total) {
       const merchant = labeledText(raw, ["comercio", "establecimiento", "negocio"]);
@@ -1989,6 +2294,115 @@ function parseStatementText(text, sourceKind) {
   };
 }
 
+/* Enlaza un reverso con su original por referencia, monto, cuenta,
+   fecha y concepto. Si duda (sin original, varios candidatos o monto
+   que no coincide), devuelve razones de Revisar y bloquea hasta que
+   la usuaria confirme o elija el original en el desplegable. */
+function reversalTypeHint(concept) {
+  const c = norm(concept);
+  if (/comision/.test(c) && !/(transferencia|pago|compra|cargo|prestamo)/.test(c.replace(/comision/g, ""))) return "fee";
+  if (/pago.*tarjeta|tarjeta.*pago/.test(c)) return "card_payment";
+  if (/prestamo/.test(c)) return /recibido|desembolso/.test(c) ? "loan_received" : "loan_payment";
+  if (/transferencia/.test(c)) return "transfer";
+  if (/(deposito|ingreso|salario|sueldo|nomina)/.test(c)) return "income";
+  if (/cashback|recompensa/.test(c)) return "cashback";
+  if (/(devolucion|reembolso|refund)/.test(c)) return "refund";
+  if (/interes/.test(c)) return "interest";
+  if (/(compra|cargo|comision)/.test(c)) return "expense";
+  return "";
+}
+function linkReversalRow(row, accountId, movements) {
+  const commRev = row.commissionReversedCents || 0;
+  const principal = Math.max(0, (row.amountCents || 0) - commRev);
+  const manualId = row.linkedManually ? (row.linkedMovementId ?? row.originalMovementId ?? null) : null;
+  if (manualId != null) {
+    const original = movements.find((m) => m.id === Number(manualId) &&
+      !["reversal", "cashback_pending"].includes(m.type)) || null;
+    if (!original) return { original: null, reasons: ["original"], commissionReversedCents: commRev };
+    const inferred = original.type === "fee" ? row.amountCents : commRev;
+    const reasons = [];
+    if (inferred > row.amountCents) reasons.push("comisión");
+    if (reversalCapError(original, row.amountCents, inferred, row.id)) reasons.push("ya revertido");
+    return { original, reasons, commissionReversedCents: inferred };
+  }
+  const strip = (x) => norm(x).replace(/\b(reverso|reversion|reversal|anulacion|cancelacion|anulado|anulada|de|la|el|comision|devuelta|revertida|reversada)\b/g, " ").replace(/\s+/g, " ").trim();
+  const hint = reversalTypeHint(row.concept);
+  const refs = [row.originalReference, row.reference].filter(Boolean).map(String);
+  const candidates = [];
+  for (const m of movements) {
+    if (["reversal", "cashback_pending"].includes(m.type)) continue;
+    if (m.currency !== row.currency) continue;
+    if (isValidDate(row.date) && m.date > row.date) continue;
+    if (accountId && m.accountId !== accountId && m.toAccountId !== accountId) continue;
+    const mRef = String(m.bankRef || "").replace(/^(client:|rec:)/, "");
+    const exactRef = Boolean(mRef && refs.includes(mRef));
+    const exactPrincipal = principal > 0 && principal === m.amountCents;
+    const exactTotal = (m.commissionCents || 0) > 0 && row.amountCents === m.amountCents + m.commissionCents;
+    const commissionAlone = commRev > 0 && commRev === row.amountCents &&
+      (row.amountCents === (m.commissionCents || 0) || (m.type === "fee" && row.amountCents === m.amountCents));
+    const partial = principal > 0 && principal < m.amountCents;
+    const amountMatch = exactPrincipal || exactTotal || commissionAlone;
+    if (!amountMatch && !partial && !exactRef) continue;
+    const effectiveComm = m.type === "fee" ? row.amountCents
+      : exactTotal && commRev === 0 && row.commissionMentioned ? m.commissionCents : commRev;
+    const capError = reversalCapError(m, row.amountCents, effectiveComm, row.id);
+    let score = 0;
+    if (exactRef) score += 100;
+    if (row.originalDate && m.date === row.originalDate) score += 25;
+    if (amountMatch) score += 50;
+    else if (partial) score += 15;
+    if (accountId) score += 20;
+    const stripped = strip(row.concept);
+    if (stripped && strip(m.concept) && conceptSimilar(stripped, strip(m.concept))) score += 25;
+    if (row.destinationName && conceptSimilar(m.concept, row.destinationName)) score += 15;
+    const age = isValidDate(row.date) ? daysBetween(m.date, row.date) : 999;
+    score += age <= 7 ? 10 : age <= 30 ? 7 : age <= 90 ? 3 : 0;
+    if (hint) score += (hint === m.type || (hint === "expense" && m.type === "fee") ||
+      (hint === "fee" && (m.commissionCents || 0) > 0)) ? 15 : -20;
+    if (capError) score -= 60;
+    candidates.push({ m, score, exactRef, amountMatch, partial, capError, effectiveComm });
+  }
+  candidates.sort((a, b) => b.score - a.score || b.m.date.localeCompare(a.m.date));
+  const top = candidates[0] || null;
+  if (!top) return { original: null, reasons: ["original"], commissionReversedCents: commRev };
+  const second = candidates[1] || null;
+  const reasons = [];
+  if (top.capError) reasons.push("ya revertido");
+  if (!top.amountMatch) reasons.push("monto original");
+  const ambiguous = second && second.score >= top.score - 14 &&
+    !(top.exactRef && !second.exactRef);
+  if (ambiguous || top.score < 75) reasons.push("original");
+  if (row.commissionMentioned && top.effectiveComm === 0 &&
+      (top.m.commissionCents || 0) > 0 && row.amountCents === top.m.amountCents) {
+    reasons.push("comisión"); // dice comisión pero el monto es solo principal
+  }
+  if (top.effectiveComm > row.amountCents) reasons.push("comisión");
+  return {
+    original: top.m,
+    reasons: [...new Set(reasons)],
+    commissionReversedCents: top.effectiveComm,
+  };
+}
+function refreshReversalPreviewRow(row, accountId) {
+  if (row.type !== "reversal") return null;
+  const link = linkReversalRow(row, accountId, visible("movements"));
+  row.linkedMovementId = link.original?.id ?? null;
+  row.originalMovementId = link.original?.id ?? null;
+  row.originalType = link.original?.type || row.originalType || "";
+  row.commissionReversedCents = link.commissionReversedCents;
+  row.commissionCents = 0;
+  if (link.original && !row.categoryTouched) row.categoryId = link.original.categoryId ?? null;
+  row.toAccountId = link.original &&
+    ["transfer", "card_payment", "loan_payment"].includes(link.original.type)
+    ? (link.original.toAccountId ?? null) : null;
+  const keep = (row.reviewReasons || []).filter((r) =>
+    !["original", "monto original", "ya revertido", "comisión"].includes(r));
+  row.reviewReasons = [...keep, ...link.reasons];
+  if (link.reasons.length) row.reviewed = false;
+  else if (!row.reviewReasons.length) row.reviewed = true;
+  return link;
+}
+
 function buildImportPreview(extracted, sourceKind) {
   const data = sortedVisible();
   const last4 = extracted.accountLast4;
@@ -2011,6 +2425,7 @@ function buildImportPreview(extracted, sourceKind) {
     suggested = candidates.length === 1 ? candidates[0] : null;
   }
   const movDirection = (m, accId) => {
+    if (m.type === "reversal") return reversalDirectionForAccount(m, accId);
     if (m.toAccountId === accId && ["transfer", "card_payment"].includes(m.type)) return "credit";
     if (m.accountId !== accId) return null;
     return ["income", "interest", "loan_received", "cashback", "cashback_pending", "refund"].includes(m.type) ? "credit" : "debit";
@@ -2023,8 +2438,18 @@ function buildImportPreview(extracted, sourceKind) {
       match = data.movements.find((m) => !used.has(m.id) && m.accountId === suggested.id &&
         m.type === "interest" && /(ganancia|rendimiento)/i.test(m.concept) && m.currency === r.currency);
     }
-    if (suggested && !match && r.amountCents > 0) {
-      match = data.movements.find((m) => !used.has(m.id) &&
+    if (suggested && !match && r.amountCents > 0 && r.type === "reversal") {
+      // Reimportar el mismo reverso no duplica; el original NO es duplicado.
+      match = data.movements.find((m) => !used.has(m.id) && m.type === "reversal" &&
+        m.currency === r.currency &&
+        ((r.reference && m.bankRef === r.reference) ||
+          (m.amountCents === r.amountCents &&
+            (m.accountId === suggested.id || m.toAccountId === suggested.id) &&
+            Math.abs(daysBetween(m.date, r.date)) <= 4 &&
+            conceptSimilar(m.concept, r.concept))));
+    }
+    if (suggested && !match && r.amountCents > 0 && r.type !== "reversal") {
+      match = data.movements.find((m) => !used.has(m.id) && m.type !== "reversal" &&
         (m.accountId === suggested.id || m.toAccountId === suggested.id) &&
         (m.amountCents === r.amountCents || m.amountCents + m.commissionCents === r.amountCents) &&
         m.currency === r.currency && movDirection(m, suggested.id) === r.direction &&
@@ -2036,7 +2461,7 @@ function buildImportPreview(extracted, sourceKind) {
     let cat = wantedCat ? data.categories.find((c) => norm(c.name) === norm(wantedCat) &&
       (["income", "interest", "cashback"].includes(r.type) ? c.kind === "income"
         : ["expense", "fee", "refund"].includes(r.type) ? c.kind === "expense" : true)) : null;
-    if (!cat && !["transfer", "card_payment"].includes(r.type)) {
+    if (!cat && !["transfer", "card_payment", "reversal"].includes(r.type)) {
       // Sin heredar categoría por palabras genéricas (refund, pago, compra…):
       // una devolución desconocida queda Sin categoría / Revisar.
       const stripGeneric = (x) => norm(x).replace(/\b(purchase|returns?|refund|devolucion|reembolso|pago|compra|credito|comercio|transferencia|abono|cargo)\b/g, " ").trim();
@@ -2066,13 +2491,13 @@ function buildImportPreview(extracted, sourceKind) {
     if (!(r.amountCents > 0)) reviewReasons.push("monto");
     if (!isValidDate(r.date)) reviewReasons.push("fecha");
     if (r.currency !== extracted.currency) reviewReasons.push("moneda");
-    if (!["transfer", "card_payment"].includes(r.type) && !cat) reviewReasons.push("categoría");
+    if (!["transfer", "card_payment", "reversal"].includes(r.type) && !cat) reviewReasons.push("categoría");
     if (["transfer", "card_payment"].includes(r.type) && r.direction === "debit" && !dest && !r.destinationName) reviewReasons.push("destino");
     if (["transfer", "card_payment", "loan_payment"].includes(r.type) && r.direction === "debit" && !r.commissionSource && r.commissionCents === 0 && suggested?.kind !== "cash") reviewReasons.push("comisión");
-    return {
+    const out = {
       ...r,
       reviewReasons, reviewed: reviewReasons.length === 0,
-      commissionCents,
+      commissionCents: r.type === "reversal" ? 0 : commissionCents,
       commissionSource: r.commissionSource || (commissionCents > 0 ? "banco" : ""),
       categoryName: cat ? cat.name : "",
       categoryId: ["card_payment", "transfer"].includes(r.type) ? null : (cat?.id ?? null),
@@ -2087,7 +2512,40 @@ function buildImportPreview(extracted, sourceKind) {
       toAccountId: r.suggestedToAccountId ?? dest?.id ?? null,
       include: r.currency === extracted.currency,
     };
+    if (out.type === "reversal" && !out.matchMovementId) {
+      refreshReversalPreviewRow(out, suggested?.id ?? null);
+      const linkedCat = out.categoryId != null
+        ? data.categories.find((c) => c.id === out.categoryId) : null;
+      out.categoryName = linkedCat ? linkedCat.name : "";
+    } else if (out.type === "reversal" && out.matchMovementId) {
+      const dup = data.movements.find((m) => m.id === out.matchMovementId);
+      out.linkedMovementId = dup?.linkedMovementId ?? dup?.originalMovementId ?? null;
+      out.originalMovementId = out.linkedMovementId;
+      out.originalType = dup?.originalType || "";
+      out.commissionReversedCents = dup?.commissionReversedCents || out.commissionReversedCents || 0;
+      if (dup?.categoryId != null) out.categoryId = dup.categoryId;
+    }
+    return out;
   });
+  // Original en el mismo estado: aún no está guardado, pero al confirmar
+  // se enlaza con la fila que se inserte de este mismo lote.
+  for (const r of rows) {
+    if (r.type !== "reversal" || r.matchMovementId || r.linkedMovementId) continue;
+    const principal = Math.max(0, r.amountCents - (r.commissionReversedCents || 0));
+    const strip = (x) => norm(x).replace(/\b(reverso|reversion|reversal|anulacion|cancelacion|anulado|anulada|de|la|el|comision|devuelta|revertida|reversada)\b/g, " ").trim();
+    const inBatch = rows.filter((o) => o !== r && o.include && o.type !== "reversal" &&
+      o.currency === r.currency && o.date <= r.date &&
+      (principal === o.amountCents || r.amountCents === o.amountCents + (o.commissionCents || 0) ||
+        ((r.commissionReversedCents || 0) === r.amountCents &&
+          (r.amountCents === (o.commissionCents || 0) || (o.type === "fee" && r.amountCents === o.amountCents)))) &&
+      strip(r.concept) && conceptSimilar(strip(r.concept), strip(o.concept)));
+    if (inBatch.length === 1) {
+      r.originalInBatch = true;
+      r.matchLabel = "Original en este estado";
+      r.reviewReasons = (r.reviewReasons || []).filter((x) => x !== "original");
+      if (!r.reviewReasons.length) r.reviewed = true;
+    }
+  }
   const warnings = [];
   if (extracted.openingCents != null && extracted.closingCents != null) {
     const signed = rows.filter((r) => r.currency === extracted.currency)
@@ -2171,12 +2629,16 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
   const claimed = new Set();
   const cashbackPurchases = [];
   const directionOf = (m) => {
+    if (m.type === "reversal") return reversalDirectionForAccount(m, acc.id);
     if (m.toAccountId === acc.id && ["transfer", "card_payment"].includes(m.type)) return "credit";
     if (m.accountId !== acc.id) return null;
     return ["income", "interest", "loan_received", "cashback", "cashback_pending", "refund"].includes(m.type) ? "credit" : "debit";
   };
   const family = (t) => (t === "cashback_pending" ? "cashback" : t === "fee" ? "expense" : t);
-  for (const r of rows) {
+  const rowQueue = [...rows];
+  const deferredReversals = new Set();
+  while (rowQueue.length) {
+    const r = rowQueue.shift();
     coherentRow(r);
     if (!r.include || !(r.amountCents > 0)) { skipped++; continue; }
     if (r.reviewReasons?.length && !r.reviewed) throw new Error(`Revisa antes de guardar: ${r.reviewReasons.join(", ")}.`);
@@ -2188,6 +2650,121 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
       else if (["income", "interest", "cashback"].includes(r.type) && cat.kind !== "income") throw new Error("Categoría no coincide con el tipo.");
       else if (["expense", "fee", "refund"].includes(r.type) && cat.kind !== "expense") throw new Error("Categoría no coincide con el tipo.");
     }
+    if (r.type === "reversal") {
+      // Si el original viene después en el mismo lote (estado en orden
+      // inverso), el reverso espera a que esa fila se inserte.
+      if ((r.linkedMovementId ?? r.originalMovementId ?? null) == null &&
+          !deferredReversals.has(r) &&
+          rowQueue.some((o) => o.include && o.type !== "reversal" &&
+            o.amountCents > 0 && conceptSimilar(o.concept, r.concept))) {
+        deferredReversals.add(r);
+        rowQueue.push(r);
+        continue;
+      }
+      if ((r.commissionReversedCents || 0) < 0 ||
+          (r.commissionReversedCents || 0) > r.amountCents) {
+        throw new Error("La comisión revertida va incluida en el monto: no puede pasarlo.");
+      }
+      const existingRev = visible("movements");
+      const linkedId = r.linkedMovementId ?? r.originalMovementId ?? null;
+      // Antiduplicado: reimportar el mismo reverso confirma, no duplica.
+      const dup = existingRev.find((m) => !claimed.has(m.id) && m.type === "reversal" &&
+        m.currency === acc.currency &&
+        ((r.matchMovementId && m.id === r.matchMovementId) ||
+          (r.reference && m.bankRef === r.reference) ||
+          (linkedId != null && (m.linkedMovementId ?? m.originalMovementId) === linkedId &&
+            m.amountCents === r.amountCents && m.date === r.date &&
+            conceptSimilar(m.concept, r.concept)) ||
+          (m.amountCents === r.amountCents && m.date === r.date &&
+            (m.accountId === acc.id || m.toAccountId === acc.id) &&
+            norm(m.concept) === norm(r.concept))));
+      if (dup) {
+        claimed.add(dup.id);
+        dup.confirmedBank = 1;
+        markChanged("movements", dup);
+        confirmed++;
+        continue;
+      }
+      let original = null;
+      if (linkedId == null) {
+        // Original insertado en este mismo lote o ya existente sin enlazar
+        // en la vista previa: enlazar solo si no hay duda.
+        const link = linkReversalRow({ ...r, linkedManually: false }, acc.id, existingRev);
+        if (link.original && !link.reasons.length) {
+          original = link.original;
+          r.commissionReversedCents = link.commissionReversedCents;
+        }
+      }
+      if (linkedId != null) {
+        original = existingRev.find((m) => m.id === Number(linkedId) &&
+          !["reversal", "cashback_pending"].includes(m.type)) || null;
+        if (!original) throw new Error("Revisa el reverso: el original ya no existe.");
+        if (original.accountId !== acc.id && original.toAccountId !== acc.id) {
+          throw new Error("El original no es de esta cuenta. Revisa el reverso.");
+        }
+        if (original.type === "fee") r.commissionReversedCents = r.amountCents;
+        const capError = reversalCapError(original, r.amountCents,
+          r.commissionReversedCents || 0, null);
+        if (capError) throw new Error(capError);
+      }
+      if (original && linkedId == null) {
+        const capError = reversalCapError(original, r.amountCents,
+          r.commissionReversedCents || 0, null);
+        if (capError) throw new Error(capError);
+      }
+      const hint = reversalTypeHint(r.concept);
+      let accountId = acc.id;
+      let toAccountId = null;
+      let originalType = original?.type || r.originalType || "";
+      let debtId = original?.debtId ?? r.debtId ?? null;
+      let goalId = original?.goalId ?? r.goalId ?? null;
+      if (original) {
+        accountId = original.accountId ?? null;
+        toAccountId = ["transfer", "card_payment", "loan_payment"].includes(original.type)
+          ? (original.toAccountId ?? null) : null;
+      } else if (!originalType) {
+        // Desconocido confirmado tras Revisar: se interpreta por el
+        // documento y la dirección, sin inventar comisión ni original.
+        if (hint === "card_payment" && acc.kind === "credit" && r.direction === "debit") {
+          originalType = "card_payment"; accountId = null; toAccountId = acc.id;
+        } else if (hint === "card_payment" || hint === "loan_payment" || hint === "transfer") {
+          originalType = hint;
+        } else if (r.direction === "debit") {
+          originalType = "income";
+        } else {
+          originalType = hint === "fee" ? "fee" : "expense";
+        }
+      } else if (["transfer", "card_payment", "loan_payment"].includes(originalType)) {
+        toAccountId = r.toAccountId ?? null;
+        if (toAccountId === acc.id && r.direction === "debit") accountId = null;
+      }
+      const row = {
+        id: nextId("movements"), date: r.date, type: "reversal", amountCents: r.amountCents,
+        commissionCents: 0, commissionReversedCents: r.commissionReversedCents || 0,
+        linkedMovementId: original?.id ?? null, originalMovementId: original?.id ?? null,
+        originalType, originalReference: r.originalReference || "",
+        accountId, toAccountId, thirdParty: 0,
+        categoryId: r.categoryId ?? (!r.categoryTouched ? (original?.categoryId ?? null) : null),
+        debtId, goalId, concept: r.concept, note: "",
+        currency: r.currency ?? currency, source, confirmedBank: 1,
+        bankRef: r.reference || "", affectsBalance: asHistory ? 0 : 1,
+        createdAt: new Date().toISOString(), _del: 0,
+      };
+      tables.movements.push(row);
+      markChanged("movements", row);
+      if (!asHistory) {
+        balanceDelta += movementEffect(acc, row);
+        if (originalType === "transfer") {
+          for (const a of visible("accounts").filter((x) =>
+            x.id === row.accountId || x.id === row.toAccountId)) {
+            if (a.id !== acc.id) adjustFundUnits(a.id, movementEffect(a, row), "transfer");
+          }
+        }
+      }
+      if (original) syncCashbackPending(original);
+      inserted++;
+      continue;
+    }
     const existing = visible("movements");
     let match = r.matchMovementId
       ? existing.find((m) => m.id === r.matchMovementId && !claimed.has(m.id)) : null;
@@ -2196,7 +2773,7 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
         m.type === "interest" && /(ganancia|rendimiento)/i.test(m.concept));
     }
     if (!match) {
-      match = existing.find((m) => !claimed.has(m.id) &&
+      match = existing.find((m) => !claimed.has(m.id) && m.type !== "reversal" &&
         (m.accountId === acc.id || m.toAccountId === acc.id) &&
         (m.amountCents === r.amountCents || m.amountCents + m.commissionCents === r.amountCents) &&
         m.currency === (r.currency ?? currency) && directionOf(m) === r.direction &&
@@ -2288,6 +2865,7 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
       interestTaxCents: type === "interest" && isBankInterestAccount(acc) ? (r.withholdingCents || 0) : 0,
       interestTaxBps: type === "interest" && isBankInterestAccount(acc) ? accountTaxBps(acc) : 0,
       categoryId: ["card_payment", "transfer"].includes(type) ? null : r.categoryId,
+      commissionReversedCents: 0, linkedMovementId: null, originalMovementId: null, originalType: "",
       debtId: null, goalId: null, concept: r.concept, note: "",
       currency: r.currency ?? currency, source, confirmedBank: 1,
       bankRef: r.reference || "", affectsBalance: asHistory ? 0 : 1,
@@ -2381,13 +2959,31 @@ function movementSign(m, data) {
     case "expense": case "fee": return { text: `−${amt}`, cls: "red" };
     case "refund":
       return acc?.kind === "credit"
-        ? { text: `${amt} menos deuda`, cls: "green" }
+        ? { text: `-${amt} deuda`, cls: "green" }
         : { text: `+${amt}`, cls: "green" };
-    case "cashback": return { text: `−${fmt(Math.abs(m.amountCents), m.currency)} deuda`, cls: "green" };
+    case "reversal": {
+      const t = m.originalType || "";
+      if (["transfer", "card_payment", "loan_payment"].includes(t)) {
+        if (acc?.kind === "credit") return { text: `-${amt} deuda`, cls: "green" };
+        if (!m.accountId && dst?.kind === "credit") {
+          return { text: `+${fmt(reversalPrincipalCents(m), m.currency)} deuda`, cls: "red" };
+        }
+        return { text: `+${amt}`, cls: "green" };
+      }
+      if (acc?.kind === "credit") {
+        return isReversalCreditBack(m)
+          ? { text: `-${amt} deuda`, cls: "green" }
+          : { text: `+${amt} deuda`, cls: "red" };
+      }
+      return isReversalCreditBack(m)
+        ? { text: `+${amt}`, cls: "green" }
+        : { text: `−${amt}`, cls: "red" };
+    }
+    case "cashback": return { text: `-${fmt(Math.abs(m.amountCents), m.currency)} deuda`, cls: "green" };
     case "cashback_pending": return { text: `pend. ${amt}`, cls: "amber" };
     case "card_payment":
       return dst?.kind === "credit" && !m.accountId
-        ? { text: `−${amt} deuda`, cls: "green" }
+        ? { text: `-${amt} deuda`, cls: "green" }
         : { text: `−${amt}`, cls: "dim" };
     case "loan_payment": return { text: `−${amt}`, cls: "dim" };
     case "transfer":
@@ -2406,6 +3002,7 @@ function movementListHtml(movs, data, emptyText) {
     const net = list.reduce((s, m) => {
       if (!m.affectsBalance || m.currency !== "DOP") return s;
       if (["income", "interest", "loan_received", "cashback", "refund"].includes(m.type)) { hasFlow = true; return s + m.amountCents; }
+      if (m.type === "reversal") { hasFlow = true; return s + reversalDailyNetCents(m); }
       if (["expense", "fee", "loan_payment"].includes(m.type) || isThirdPartyTransfer(m)) { hasFlow = true; return s - m.amountCents - m.commissionCents; }
       if (m.commissionCents > 0) { hasFlow = true; return s - m.commissionCents; }
       return s;
@@ -2425,6 +3022,8 @@ function movementListHtml(movs, data, emptyText) {
           accName(m.toAccountId) ? `→ ${accName(m.toAccountId)}` : (isThirdPartyTransfer(m) ? "→ Tercero" : ""),
           catLabel && !conceptNorm.includes(norm(catLabel)) ? catLabel : "",
           m.commissionCents > 0 ? `comisión ${fmt(m.commissionCents, m.currency)}` : "",
+          m.type === "reversal" && m.commissionReversedCents > 0
+            ? `comisión devuelta ${fmt(m.commissionReversedCents, m.currency)}` : "",
         ].filter(Boolean).join(" · ");
         return `<div class="mov">${icon(movementIcon(m.type), 24)}
           <button type="button" class="main" aria-label="Editar ${esc(m.concept || TYPE_LABEL[m.type])}" data-action="edit-movement" data-id="${m.id}">
@@ -2667,8 +3266,23 @@ function libroHtml(data) {
 
 function mapaHtml(data) {
   const spentByCat = new Map(), receivedByCat = new Map(), historyByCat = new Map();
+  const catKindById = new Map(data.categories.map((c) => [c.id, c.kind]));
   for (const m of data.movements) {
     if (!m.date.startsWith(month) || m.categoryId == null || m.currency !== "DOP") continue;
+    if (m.type === "reversal") {
+      // Compensa la categoría del original, como la devolución:
+      // gasto baja lo gastado; ingreso baja lo recibido.
+      if (catKindById.get(m.categoryId) === "income") {
+        const delta = -reversalIncomeCompensationCents(m);
+        if (!m.affectsBalance) historyByCat.set(m.categoryId, (historyByCat.get(m.categoryId) ?? 0) + delta);
+        else receivedByCat.set(m.categoryId, (receivedByCat.get(m.categoryId) ?? 0) + delta);
+      } else {
+        const delta = -reversalExpenseCompensationCents(m);
+        if (!m.affectsBalance) historyByCat.set(m.categoryId, (historyByCat.get(m.categoryId) ?? 0) + delta);
+        else spentByCat.set(m.categoryId, (spentByCat.get(m.categoryId) ?? 0) + delta);
+      }
+      continue;
+    }
     const isIn = ["income", "interest", "cashback"].includes(m.type);
     const isOut = ["expense", "fee", "refund"].includes(m.type) || isThirdPartyTransfer(m);
     if (!isIn && !isOut) continue;
@@ -2949,7 +3563,9 @@ function openMovementForm(preset = {}) {
   const dstInit = data.accounts.find((a) => a.id === Number(destInit));
   const amountInit = toCents(draft?.amount ?? (p.amountCents ? toInput(p.amountCents) : ""));
   const commissionInit = draft?.commission != null && draft?.commission !== ""
-    ? toCents(draft.commission) : (p.commissionCents || 0);
+    ? toCents(draft.commission)
+    : (type === "reversal" ? (p.commissionReversedCents || 0) : (p.commissionCents || 0));
+  const linkedInit = draft?.linkedMovementId ?? p.linkedMovementId ?? p.originalMovementId ?? "";
   const noteGross = /Bruto\s*([\d.,]+)[^=]*DGII\s*([\d.,]+)/i.exec(p.note || "");
   const grossInitRaw = draft?.interestGross ?? (p.interestGrossCents
     ? toInput(p.interestGrossCents) : (noteGross ? toInput(toCents(noteGross[1])) : ""));
@@ -2959,8 +3575,13 @@ function openMovementForm(preset = {}) {
   const taxInit = toCents(taxInitRaw) ? taxInitRaw : "";
   const taxPctInit = draft?.interestTaxPct ??
     numValue((p.interestTaxBps ?? accountTaxBps(srcInit)) / 100);
-  const cats = data.categories.filter((c) =>
-    ["income", "interest", "cashback", "cashback_pending"].includes(type) ? c.kind === "income" : c.kind === "expense");
+  const cats = data.categories.filter((c) => type === "reversal" ? true
+    : ["income", "interest", "cashback", "cashback_pending"].includes(type) ? c.kind === "income" : c.kind === "expense");
+  const originalOptions = data.movements
+    .filter((m) => !["reversal", "cashback_pending"].includes(m.type) && m.id !== p.id)
+    .slice(0, 200)
+    .map((m) => `<option value="${m.id}" ${String(linkedInit) === String(m.id) ? "selected" : ""}>${dateLabel(m.date)} · ${esc(m.concept || TYPE_LABEL[m.type])} · ${fmt(m.amountCents, m.currency)}</option>`)
+    .join("");
   openSheet(p.id ? "Editar movimiento" : "Nuevo movimiento", movementIcon(type), `
     <form id="movement-form" class="form" novalidate>
       ${draft?.amount || draft?.concept ? `<p class="warn-box" style="display:flex;justify-content:space-between">Borrador recuperado.
@@ -2969,8 +3590,8 @@ function openMovementForm(preset = {}) {
         ${Object.entries(TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${type === k ? "selected" : ""}>${v}</option>`).join("")}</select>`)}
       <div class="cols2">
         <div id="mov-amount-wrap">${field("Monto (RD$)", `<input class="input" name="amount" aria-label="Monto" inputmode="decimal" placeholder="0.00" value="${esc(amountInit ? (draft?.amount ?? toInput(p.amountCents)) : "")}">`)}</div>
-        <div id="mov-commission-wrap" class="${commissionApplies(type) ? "" : "hidden"}">
-        ${field("Comisión", `<input class="input" name="commission" aria-label="Comisión" inputmode="decimal" placeholder="0.00" value="${esc(commissionInit ? (draft?.commission ?? toInput(p.commissionCents)) : "")}">`)}
+        <div id="mov-commission-wrap" class="${commissionApplies(type) || type === "reversal" ? "" : "hidden"}">
+        ${field(type === "reversal" ? "Comisión revertida" : "Comisión", `<input class="input" name="commission" aria-label="${type === "reversal" ? "Comisión revertida incluida en el monto" : "Comisión"}" inputmode="decimal" placeholder="0.00" value="${esc(commissionInit ? (draft?.commission ?? toInput(commissionInit)) : "")}">`)}
         </div>
       </div>
       <div id="mov-interest-wrap" class="${type === "interest" && isBankInterestAccount(srcInit) ? "" : "hidden"}">
@@ -2984,7 +3605,7 @@ function openMovementForm(preset = {}) {
         </div>
       </div>
       <div id="mov-commission-note"></div>
-      <div id="mov-account-wrap">${field(type === "card_payment" ? "Sale de (tu cuenta)" : needsDest ? "Sale de" : ["income", "refund", "interest", "loan_received", "cashback"].includes(type) ? "Entra a" : "Cuenta",
+      <div id="mov-account-wrap">${field(type === "card_payment" ? "Sale de (tu cuenta)" : needsDest ? "Sale de" : ["income", "refund", "reversal", "interest", "loan_received", "cashback"].includes(type) ? "Entra a" : "Cuenta",
         `<select class="input" name="accountId" aria-label="Cuenta origen" id="mov-account">
           <option value="">Elige…</option>${accountOptions(data, draft?.accountId ?? p.accountId)}</select>`)}</div>
       <div id="mov-dest-wrap" class="${needsDest ? "" : "hidden"}">
@@ -2993,6 +3614,10 @@ function openMovementForm(preset = {}) {
             <option value="">${p.goalId ? "Meta (sin cuenta)" : "Elige…"}</option>
             ${p.goalId ? "" : `<option value="third" ${String(destInit) === "third" ? "selected" : ""}>Tercero</option>`}
             ${accountOptions(data, destInit, false)}</select>`)}
+      </div>
+      <div id="mov-original-wrap" class="${type === "reversal" ? "" : "hidden"}">
+        ${field("Original", `<select class="input" name="linkedMovementId" aria-label="Movimiento original del reverso">
+          <option value="">Sin original en la app</option>${originalOptions}</select>`)}
       </div>
       <div id="mov-debt-wrap" class="${["loan_received", "loan_payment"].includes(type) ? "" : "hidden"}">
         ${field("Préstamo/deuda", `<select class="input" name="debtId" aria-label="Préstamo">
@@ -3005,7 +3630,7 @@ function openMovementForm(preset = {}) {
           Ya ocurrió antes · no toca cuentas ni saldos de hoy</span></label>
         <p class="note-box">Sin cuenta obligatoria. No cuenta como gasto/ingreso de hoy; solo baja el préstamo.</p>
       </div>
-      ${field("Categoría", `<select class="input" name="categoryId" aria-label="Categoría">
+      ${field("Categoría", `<select class="input" name="categoryId" aria-label="Categoría" id="mov-category">
         <option value="">Sin categoría</option>
         ${cats.map((c) => `<option value="${c.id}" ${String(draft?.categoryId ?? p.categoryId ?? "") === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>`)}
       <div class="cols2">
@@ -3080,6 +3705,31 @@ function openMovementForm(preset = {}) {
       ? `<p class="note-box">Bruto ${fmt(g2)} − DGII ${fmt(t2)} = <b>${fmt(n2)}</b></p>` : "";
   };
   const updateCommission = (changed) => {
+    if (changed === "linkedMovementId") {
+      const original = data.movements.find((m) =>
+        m.id === Number(form.elements.linkedMovementId?.value));
+      if (original) {
+        form.elements.accountId.value = String(original.accountId ?? original.toAccountId ?? "");
+        if (form.elements.categoryId) form.elements.categoryId.value = String(original.categoryId ?? "");
+        if (!form.elements.amount.value) form.elements.amount.value = toInput(original.amountCents);
+        if (!form.elements.concept.value) {
+          form.elements.concept.value = `Reverso ${original.concept || TYPE_LABEL[original.type]}`.slice(0, 160);
+        }
+      }
+    }
+    if (changed === "type") {
+      const t0 = form.elements.type.value;
+      const sel = form.elements.categoryId;
+      if (sel) {
+        const cur = sel.value;
+        const list = data.categories.filter((c) => t0 === "reversal" ? true
+          : ["income", "interest", "cashback", "cashback_pending"].includes(t0)
+            ? c.kind === "income" : c.kind === "expense");
+        sel.innerHTML = `<option value="">Sin categoría</option>` +
+          list.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+        sel.value = list.some((c) => String(c.id) === cur) ? cur : "";
+      }
+    }
     const fd = new FormData(form);
     const t = fd.get("type");
     const src = data.accounts.find((a) => a.id === Number(fd.get("accountId")));
@@ -3090,12 +3740,20 @@ function openMovementForm(preset = {}) {
     const amountCents = toCents(form.elements.amount.value);
     const hist = ["loan_received", "loan_payment"].includes(t) && form.elements.historical?.checked;
     const applies = commissionApplies(t) && !hist;
-    $("#mov-commission-wrap").classList.toggle("hidden", !applies);
+    const showCommission = applies || t === "reversal";
+    $("#mov-commission-wrap").classList.toggle("hidden", !showCommission);
+    const commLabel = $("#mov-commission-wrap .field > span");
+    if (commLabel) commLabel.textContent = t === "reversal" ? "Comisión revertida" : "Comisión";
+    if (form.elements.commission) {
+      form.elements.commission.setAttribute("aria-label",
+        t === "reversal" ? "Comisión revertida incluida en el monto" : "Comisión");
+    }
+    $("#mov-original-wrap")?.classList.toggle("hidden", t !== "reversal");
     if (applies && !commissionTouched) {
       const suggested = suggestedCommission(t, amountCents, src, dst);
       form.elements.commission.value = suggested > 0 ? toInput(suggested) : "";
     }
-    const commissionCents = applies ? toCents(form.elements.commission.value) : 0;
+    const commissionCents = showCommission ? toCents(form.elements.commission.value) : 0;
     const totalOut = amountCents + commissionCents;
     let html = "";
     if (applies && amountCents > 0 && (commissionCents > 0 || isThird)) {
@@ -3110,6 +3768,11 @@ function openMovementForm(preset = {}) {
       if (!historical && totalOut > available) {
         html += `<p role="alert" class="error-box">${esc(shortAccountName(src.name))} no alcanza · tiene ${fmt(available, src.currency)} · salen ${fmt(totalOut, src.currency)}</p>`;
       }
+    }
+    if (t === "reversal" && amountCents > 0) {
+      html += commissionCents > amountCents
+        ? `<p role="alert" class="error-box">La comisión revertida va incluida en el monto.</p>`
+        : `<p class="note-box">Vuelve <b>${fmt(amountCents)}</b>${commissionCents ? ` · comisión ${fmt(commissionCents)} incluida` : ""}</p>`;
     }
     if (t === "interest" && src && !isBankInterestAccount(src)) {
       html += `<p class="note-box">Sin DGII.</p>`;
@@ -3179,15 +3842,22 @@ function openMovementForm(preset = {}) {
       saveMovement({
         id: p.id || undefined, date: fd.get("date"), type: typeVal, amountCents,
         commissionCents: historical || !commissionApplies(typeVal) ? 0 : toCents(fd.get("commission")),
+        commissionReversedCents: typeVal === "reversal" ? toCents(fd.get("commission")) : 0,
+        linkedMovementId: typeVal === "reversal" && fd.get("linkedMovementId")
+          ? Number(fd.get("linkedMovementId")) : null,
+        originalMovementId: typeVal === "reversal" && fd.get("linkedMovementId")
+          ? Number(fd.get("linkedMovementId")) : null,
+        originalType: typeVal === "reversal" ? (p.originalType || "") : "",
         clientRef: p.bankRef?.startsWith("client:") ? p.bankRef.slice(7)
           : `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
         accountId: historical ? null : accountId, toAccountId: historical ? null : toAccountId,
         thirdParty: historical ? 0 : (isThird ? 1 : 0), historical,
         interestGrossCents, interestTaxCents, interestTaxBps,
         categoryId: fd.get("categoryId") ? Number(fd.get("categoryId")) : null,
-        debtId: fd.get("debtId") ? Number(fd.get("debtId")) : null,
+        debtId: fd.get("debtId") ? Number(fd.get("debtId")) : (p.debtId ?? null),
         goalId: p.goalId ?? null,
-        concept: (String(fd.get("concept") || "").trim() || (p.id ? "" : p.concept || "")).slice(0, 160),
+        concept: (String(fd.get("concept") || "").trim() ||
+          (p.id ? "" : p.concept || (typeVal === "reversal" ? "Reverso" : ""))).slice(0, 160),
         note,
         currency: srcAcc?.currency ?? "DOP",
       });
@@ -3663,6 +4333,7 @@ function renderHechizo() {
     const includedCount = h.rows.filter((r) => r.include).length;
     const invalidIncluded = h.rows.some((r) => r.include &&
       ((r.reviewReasons?.length && !r.reviewed) ||
+        (r.type === "reversal" && (r.commissionReversedCents || 0) > r.amountCents) ||
         !String(r.concept || "").trim() || r.amountCents <= 0 || !isValidDate(r.date) ||
         (["transfer", "card_payment"].includes(r.type) && r.direction === "debit" &&
           r.toAccountId != null && r.toAccountId === Number(h.accountId))));
@@ -3736,12 +4407,22 @@ function renderHechizo() {
             <select class="input" data-hz="categoryId" data-i="${i}" aria-label="Categoría del movimiento">
               <option value="">Sin categoría</option>
               ${data.categories.filter((c) => ["income", "interest", "cashback", "loan_received"].includes(r.type) ? c.kind === "income" : ["expense", "fee", "loan_payment", "refund"].includes(r.type) ? c.kind === "expense" : true).map((c) => `<option value="${c.id}" ${String(r.categoryId ?? "") === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>
+            ${r.type === "reversal" ? `<label class="tiny dim">Comisión revertida<input class="input" data-hz="commissionReversed" data-i="${i}" aria-label="Comisión revertida incluida en el monto" inputmode="decimal" placeholder="0.00" value="${r.commissionReversedCents ? moneyValue(r.commissionReversedCents) : ""}"></label>` : ""}
             ${!selectedAccount || r.currency !== selectedAccount.currency ? `<select class="input" data-hz="currency" data-i="${i}" aria-label="Moneda del movimiento">
               <option value="DOP" ${r.currency === "DOP" ? "selected" : ""}>RD$</option>
               <option value="USD" ${r.currency === "USD" ? "selected" : ""}>US$</option></select>` : ""}
             ${["transfer", "card_payment", "loan_payment"].includes(r.type) ? `<input class="input" data-hz="commission" data-i="${i}" aria-label="Comisión del movimiento" inputmode="decimal" placeholder="0.00" value="${r.commissionCents ? moneyValue(r.commissionCents) : ""}">` : ""}
           </div>
           ${["transfer", "card_payment", "loan_payment"].includes(r.type) && r.direction === "debit" ? `<p class="small dim" style="margin-top:.5rem">Salen ${fmt(r.amountCents + r.commissionCents, r.currency)}${r.commissionCents ? ` (${fmt(r.amountCents, r.currency)} + ${fmt(r.commissionCents, r.currency)} comisión${r.commissionSource === "documento" ? " del documento" : " según banco"})` : " · sin comisión"}${r.reference ? ` · ref. ${esc(r.reference)}` : ""}</p>` : ""}
+          ${r.type === "reversal" ? `<div style="margin-top:.5rem">
+            <label class="tiny dim">Original</label>
+            <select class="input" data-hz="linkedMovementId" data-i="${i}" aria-label="Movimiento original del reverso">
+              <option value="">Sin original en la app</option>
+              ${data.movements.filter((m) => !["reversal", "cashback_pending"].includes(m.type) && m.currency === r.currency).slice(0, 200).map((m) =>
+                `<option value="${m.id}" ${String(r.linkedMovementId ?? r.originalMovementId ?? "") === String(m.id) ? "selected" : ""}>${dateLabel(m.date)} · ${esc(m.concept || TYPE_LABEL[m.type])} · ${fmt(m.amountCents, m.currency)}</option>`).join("")}
+            </select>
+            <p class="small dim" style="margin-top:.25rem">${r.direction === "credit" ? "Vuelve" : "Sale"} ${fmt(r.amountCents, r.currency)}${r.commissionReversedCents ? ` · comisión ${fmt(r.commissionReversedCents, r.currency)} incluida` : ""}${r.originalReference ? ` · ref. original ${esc(r.originalReference)}` : r.reference ? ` · ref. ${esc(r.reference)}` : ""}</p>
+          </div>` : ""}
           ${r.grossCents != null ? `<p class="small dim" style="margin-top:.5rem">Bruto ${fmt(r.grossCents, r.currency)} − DGII ${fmt(r.withholdingCents || 0, r.currency)} = neto ${fmt(r.amountCents, r.currency)}</p>` : ""}
           ${["transfer", "card_payment"].includes(r.type) && r.direction === "debit" ? `<div style="margin-top:.5rem">
             <select class="input" data-hz="toAccountId" data-i="${i}" aria-label="Cuenta destino">
@@ -3862,6 +4543,19 @@ function bindHechizo() {
         row.commissionCents = suggestedCommission(row.type, row.amountCents, src, dst);
         row.commissionSource = row.commissionCents > 0 ? "banco" : "";
       }
+      if (row.type === "reversal" && !row.matchMovementId) {
+        if (row.linkedManually) {
+          const original = visible("movements").find((m) =>
+            m.id === (row.linkedMovementId ?? row.originalMovementId));
+          if (original && original.accountId !== Number(h.accountId) &&
+              original.toAccountId !== Number(h.accountId)) {
+            row.linkedManually = false;
+            row.linkedMovementId = null;
+            row.originalMovementId = null;
+          }
+        }
+        refreshReversalPreviewRow(row, Number(h.accountId) || null);
+      }
     }
     renderHechizo();
   });
@@ -3897,6 +4591,12 @@ function bindHechizo() {
         }
       }
       else if (key === "commission") { row.commissionCents = toCents(el.value); row.commissionTouched = true; row.commissionSource = "manual"; }
+      else if (key === "commissionReversed") row.commissionReversedCents = toCents(el.value);
+      else if (key === "linkedMovementId") {
+        row.linkedMovementId = el.value ? Number(el.value) : null;
+        row.originalMovementId = row.linkedMovementId;
+        row.linkedManually = Boolean(el.value);
+      }
       else if (key === "date") row.date = el.value;
       else if (key === "direction") row.direction = el.value;
       else if (key === "type") row.type = el.value;
@@ -3905,7 +4605,7 @@ function bindHechizo() {
       else if (key === "toAccountId") row.toAccountId = el.value ? Number(el.value) : null;
       else if (key === "balance") row.balanceAfterCents = el.value.trim() ? toCents(el.value) : null;
       coherentRow(row);
-      if (["concept", "type"].includes(key) && !row.categoryTouched) {
+      if (["concept", "type"].includes(key) && !row.categoryTouched && row.type !== "reversal") {
         const wanted = suggestCategoryName(row.concept, row.type, row.direction);
         const found = wanted ? visible("categories").find((c) => norm(c.name) === norm(wanted) &&
           (["income", "interest", "cashback"].includes(row.type) ? c.kind === "income" : c.kind === "expense")) : null;
@@ -3923,6 +4623,10 @@ function bindHechizo() {
       const cat = visible("categories").find((c) => c.id === row.categoryId);
       if (cat && ((["income", "interest", "cashback"].includes(row.type) && cat.kind !== "income") ||
         (["expense", "fee", "refund"].includes(row.type) && cat.kind !== "expense"))) row.categoryId = null;
+      if (row.type === "reversal" &&
+          ["concept", "amount", "date", "type", "commissionReversed", "linkedMovementId", "currency"].includes(key)) {
+        refreshReversalPreviewRow(row, Number(h.accountId) || null);
+      }
       renderHechizo();
     });
   });
