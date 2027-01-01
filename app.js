@@ -1633,17 +1633,32 @@ const sameRecordContent = (a, b) => {
 /* Sube SOLO la cola (documentos cambiados) y baja SOLO lo cambiado desde
    el cursor. Reintentar la misma operación no duplica: el documento es
    el mismo id+versión y si el servidor ya lo tiene, no se reescribe. */
+const SYNC_TIMEOUT_MS = 20000;
+function syncCall(promise) {
+  // Firestore puede dejar una promesa esperando red/servidor sin resolver:
+  // sin límite, el aviso quedaba en Sincronizando para siempre. Al vencer,
+  // se muestra Error/Pendiente y la cola se conserva para reintentar
+  // (mismo id de documento: reintentar no duplica).
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("sync-timeout")), SYNC_TIMEOUT_MS); }),
+  ]).finally(() => clearTimeout(timer));
+}
 async function syncNow() {
   if (!FB.adapter || FB.syncing) return { writes: 0 };
   if (!navigator.onLine && !FB.adapter.allowOfflineTest) {
+    FB.error = "";
     renderSyncStatus();
     return { writes: 0 };
   }
   FB.syncing = true;
+  FB.error = "";
+  renderSyncStatus();
   let writes = 0;
   try {
     // Bajar lo cambiado y fusionar por registro (gana el más reciente).
-    const remoteDocs = await FB.adapter.changedSince(syncCursorMs);
+    const remoteDocs = await syncCall(FB.adapter.changedSince(syncCursorMs));
     let changedLocal = false;
     let maxServerMs = syncCursorMs;
     for (const { table, data } of remoteDocs) {
@@ -1673,9 +1688,9 @@ async function syncNow() {
     // Si la cola ya trae meta (importación), esa escritura es la de meta.
     if (queue.some((q) => q.table === "meta")) FB.metaKnown = true;
     if (!FB.metaKnown) {
-      const meta = await FB.adapter.getMeta();
+      const meta = await syncCall(FB.adapter.getMeta());
       if (!meta) {
-        await FB.adapter.putMeta({ app: "pocima", version: 1, createdAt: new Date().toISOString() });
+        await syncCall(FB.adapter.putMeta({ app: "pocima", version: 1, createdAt: new Date().toISOString() }));
         writes++;
       }
       FB.metaKnown = true;
@@ -1683,7 +1698,7 @@ async function syncNow() {
     // Subir la cola: un documento por registro cambiado.
     for (const op of [...queue]) {
       if (op.table === "meta") {
-        await FB.adapter.putMeta(op.meta || { app: "pocima", version: 1 });
+        await syncCall(FB.adapter.putMeta(op.meta || { app: "pocima", version: 1 }));
         writes++;
         queue = queue.filter((q) => q.opId !== op.opId);
         continue;
@@ -1693,7 +1708,7 @@ async function syncNow() {
         queue = queue.filter((q) => q.opId !== op.opId);
         continue;
       }
-      const remote = await FB.adapter.get(op.table, op.id);
+      const remote = await syncCall(FB.adapter.get(op.table, op.id));
       if (remote && isNewerRecord(remote, row)) {
         // Sesión vieja: no sobrescribe. Adopta el registro más nuevo.
         Object.assign(row, remote);
@@ -1706,7 +1721,7 @@ async function syncNow() {
         queue = queue.filter((q) => q.opId !== op.opId);
         continue;
       }
-      await FB.adapter.put(op.table, op.id, { ...row, _serverAt: FB.adapter.serverTimestamp() });
+      await syncCall(FB.adapter.put(op.table, op.id, { ...row, _serverAt: FB.adapter.serverTimestamp() }));
       writes++;
       queue = queue.filter((q) => q.opId !== op.opId);
     }
@@ -1722,23 +1737,31 @@ async function syncNow() {
       saveSyncCursor();
     }
     saveLocal();
-    if (changedLocal) render();
+    const noticeReplaced = /Sincronizando/.test(notice);
+    if (noticeReplaced) setNotice(queue.length ? "Pendiente de sincronizar." : "Sincronizado.");
+    if (changedLocal || noticeReplaced) render();
     else renderSyncStatus();
     return { writes };
   } catch (e) {
     FB.error = "Error de sincronización";
+    const noticeReplaced = /Sincronizando/.test(notice);
+    if (noticeReplaced) setNotice("Error de sincronización.", "err");
     saveLocal();
-    renderSyncStatus();
+    if (noticeReplaced) render(); else renderSyncStatus();
     return { writes, error: e };
   } finally {
     FB.syncing = false;
-    if (queue.length && navigator.onLine) scheduleSync();
+    // Siempre refrescar al terminar: Sincronizado solo si cola vacía y
+    // sin error; si no, Pendiente/Error. Nunca quedarse en Sincronizando.
+    renderSyncStatus();
+    if (queue.length && navigator.onLine && !FB.error) scheduleSync();
   }
 }
 function syncStateLabel() {
   if (!FB.configured && !FB.adapter) return "Falta conectar Firebase · modo local sin internet.";
   if (!FB.user && !FB.adapter) return "Datos en este teléfono · crea tu cuenta para sincronizar";
   if (FB.error) return "Error de sincronización";
+  if (FB.syncing) return "Sincronizando…";
   if (queue.length) return "Pendiente";
   return "Sincronizado";
 }
@@ -1754,24 +1777,28 @@ function syncStatusHtml() {
   const email = esc(FB.user?.email || "");
   const detail = label === "Error de sincronización"
     ? `${email ? `${email} · ` : ""}tus cambios están guardados en el teléfono.`
-    : label === "Pendiente"
+    : label === "Sincronizando…"
+      ? `${email}`
+      : label === "Pendiente"
       ? `${email ? `${email} · ` : ""}${queue.length} cambio${queue.length === 1 ? "" : "s"} por subir${navigator.onLine ? "" : " · sin conexión"}.`
       : `${FB.lastSync ? `${FB.lastSync} · ` : ""}${email}`;
-  const retry = label !== "Sincronizado"
+  const retry = label !== "Sincronizado" && label !== "Sincronizando…"
     ? ` <button type="button" class="btn-soft" style="padding:.3rem .8rem;min-height:2.25rem" data-action="sync-now">Reintentar</button>`
     : "";
   return `<b>${label}</b>${detail ? ` · ${detail}` : ""}${retry}`;
 }
 function offlineBannerHtml() {
-  const show = !navigator.onLine || (FB.adapter && queue.length > 0) || FB.error;
+  const show = FB.syncing || (FB.adapter && queue.length > 0) || FB.error;
   if (!show) return '<div id="offline-banner"></div>';
   const text = FB.error
     ? "Error de sincronización · tus cambios están guardados en el teléfono"
-    : !navigator.onLine
-      ? `Pendiente · sin conexión · datos guardados${queue.length ? ` · ${queue.length} cambio${queue.length === 1 ? "" : "s"} por subir` : ""}`
-      : `Pendiente · subiendo ${queue.length} cambio${queue.length === 1 ? "" : "s"}…`;
+    : FB.syncing
+      ? `Sincronizando…${queue.length ? ` ${queue.length} cambio${queue.length === 1 ? "" : "s"}` : ""}`
+      : !navigator.onLine
+        ? `Pendiente · sin conexión · ${queue.length} cambio${queue.length === 1 ? "" : "s"} por subir`
+        : `Pendiente · ${queue.length} cambio${queue.length === 1 ? "" : "s"} por subir`;
   return `<div id="offline-banner" role="status" class="banner ${FB.error ? "err" : "warn"}"><span>${icon("clock", 18)} ${esc(text)}</span>
-    <span class="actions"><button type="button" data-action="sync-now">Reintentar</button></span></div>`;
+    ${FB.syncing ? "" : `<span class="actions"><button type="button" data-action="sync-now">Reintentar</button></span>`}</div>`;
 }
 /* Gancho mínimo de integración/pruebas: permite conectar un adaptador
    (Firestore real o simulado local) sin tocar la lógica de sincronización. */
@@ -1787,6 +1814,7 @@ window.PocimaSync = {
     render();
   },
   syncNow,
+  label: () => syncStateLabel(),
   queue: () => [...queue],
   cursor: () => syncCursorMs,
   resetCursor() {
@@ -4860,7 +4888,9 @@ function bindDynamic(data) {
       const fd = new FormData(loginForm);
       try {
         await firebaseLogin(String(fd.get("email")).trim(), String(fd.get("password")), mode === "create");
-        setNotice(mode === "create" ? "Cuenta creada. Sincronizando…" : "Sesión iniciada. Sincronizando…");
+        setNotice(mode === "create"
+          ? (FB.syncing ? "Cuenta creada. Sincronizando…" : FB.error ? "Cuenta creada. Error de sincronización." : queue.length ? "Cuenta creada. Pendiente de sincronizar." : "Cuenta creada. Sincronizado.")
+          : (FB.syncing ? "Sesión iniciada. Sincronizando…" : FB.error ? "Sesión iniciada. Error de sincronización." : queue.length ? "Sesión iniciada. Pendiente de sincronizar." : "Sesión iniciada. Sincronizado."));
       } catch (ex) {
         const msg = /auth\/invalid-credential|auth\/wrong-password|auth\/user-not-found/.test(ex.code || "")
           ? "Correo o contraseña incorrectos."
