@@ -69,6 +69,10 @@ const REFUND_RE = /(purchase returns?|payment return\s+prepaid|refund|devolucion
 const isRefundConcept = (concept) => REFUND_RE.test(norm(concept));
 const REVERSAL_RE = /(reverso|reversion|reversal|anulacion|cancelacion (?:de )?(?:cargo|transferencia|pago|compra)|(?:cargo|transferencia|pago|compra) anulad[oa]|anulado|anulada)/;
 const isReversalConcept = (concept) => REVERSAL_RE.test(norm(concept));
+const MOVEMENT_TYPES = Object.freeze(["income","expense","transfer","card_payment","loan_received","loan_payment","interest","fee","cashback","cashback_pending","refund","reversal"]);
+const TYPE_ALIAS = { reembolso:"refund", refund_payment:"refund", ajuste:"fee", adjustment:"fee", prestamo:"loan_received", loan:"loan_received" };
+const normalizeType = (t) => MOVEMENT_TYPES.includes(t) ? t : (TYPE_ALIAS[norm(t).replace(/ /g,"_")] || "expense");
+const categoryKindForType = (t) => ["income","interest","cashback","cashback_pending","loan_received","refund"].includes(t) ? "income" : ["expense","fee","loan_payment"].includes(t) ? "expense" : null;
 const KIND_LABEL = {
   cash: "Efectivo", savings: "Ahorro", checking: "Corriente", credit: "Tarjeta de crédito",
   investment: "Inversión", blocked: "Bloqueado",
@@ -142,8 +146,26 @@ function loadLocal() {
     queue = raw ? JSON.parse(raw) : [];
     if (!Array.isArray(queue)) queue = [];
   } catch { queue = []; }
+  for (const m of tables.movements) { m.type = normalizeType(m.type); }
+  cleanupOrphanMovements();
   migrateRefunds();
   dedupeCategories();
+}
+function cleanupOrphanMovements() {
+  const live = new Set(tables.accounts.filter((a) => !a._del).map((a) => a.id));
+  let changed = 0;
+  for (const m of tables.movements) {
+    if (m._del) continue;
+    const badSrc = m.accountId != null && !live.has(m.accountId);
+    const badDst = m.toAccountId != null && !live.has(m.toAccountId);
+    if (badSrc || badDst) { m._del = 1; m.deletedAt = new Date().toISOString(); markChanged("movements", m); changed++; }
+  }
+  for (const r of tables.recurrents) {
+    if (!r._del && ((r.accountId != null && !live.has(r.accountId)) || (r.toAccountId != null && !live.has(r.toAccountId)))) {
+      r._del = 1; r.deletedAt = new Date().toISOString(); markChanged("recurrents", r); changed++;
+    }
+  }
+  return changed;
 }
 /* Migra devoluciones/reversos viejos mal clasificados (ej. "Purchase
    Returns" como Pago de tarjeta) a su tipo, sin cambiar monto, fecha ni
@@ -258,9 +280,12 @@ function migrateRefunds() {
   return changed;
 }
 function saveLocal() {
-  try { localStorage.setItem(STATE_KEY, JSON.stringify(tables)); } catch { /* lleno: sigue en memoria */ }
-  try { localStorage.setItem(QUEUE_KEY, JSON.stringify(queue)); } catch { /* idem */ }
+  let ok = true;
+  try { localStorage.setItem(STATE_KEY, JSON.stringify(tables)); } catch { ok = false; }
+  try { localStorage.setItem(QUEUE_KEY, JSON.stringify(queue)); } catch { ok = false; }
+  if (!ok && typeof setNotice === "function") setNotice("No cupo guardar en el teléfono. Exporta un respaldo.", "err");
   void idbSave();
+  return ok;
 }
 /* Cola offline persistente en IndexedDB: si la app se cierra a mitad,
    al volver reanuda la cola. localStorage es la copia síncrona para
@@ -414,7 +439,7 @@ function doUndo(snapshot = undoSnapshot) {
   };
   for (const table of TABLES) {
     const snapById = new Map((snapshotData[table] || []).map((r) => [r.id, r]));
-    for (const snapRow of snapshot[table] || []) {
+    for (const snapRow of snapshotData[table] || []) {
       const current = tables[table].find((r) => r.id === snapRow.id);
       if (!current) {
         const restored = { ...snapRow, _v: (snapRow._v || 0) + 1, _u: nowMs(),
@@ -449,7 +474,7 @@ function doUndo(snapshot = undoSnapshot) {
    escribiendo en un formulario, sin re-renderizar ni tapar controles
    (pointer-events solo en sus botones). */
 const NOTICE_MS = 3000;
-const NOTICE_ACTION_MS = 8000; // Deshacer/Reintentar: tiempo real para tocar
+const NOTICE_ACTION_MS = 10000; // Deshacer/Reintentar: tiempo real para tocar
 function renderNotice() {
   if (typeof document === "undefined" || typeof document.createElement !== "function") return;
   let el = document.querySelector("#pocima-notice");
@@ -502,6 +527,8 @@ function setNotice(msg, kind = "ok", opts = {}) {
       if (opts.undo || opts.undoSnapshot) noticeActive.undoSnapshot = opts.undoSnapshot ?? undoSnapshot;
       if (opts.retry) noticeActive.retry = true;
       if (noticeActive.undoSnapshot || noticeActive.retry) noticeActive.duration = NOTICE_ACTION_MS;
+      if (noticeTimer) clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => finishNotice(), noticeActive.duration || NOTICE_MS);
       renderNotice();
       return noticeActive;
     }
@@ -714,7 +741,7 @@ function movementEffect(acc, m) {
     default: return 0;
   }
 }
-const accountBalance = (acc, movs) => acc.openingCents + movs.reduce((s, m) => s + movementEffect(acc, m), 0);
+const accountBalance = (acc, movs, asOf = todayDO()) => acc.openingCents + movs.filter((m) => !m.date || m.date <= asOf).reduce((s, m) => s + movementEffect(acc, m), 0);
 
 /* Comisión solo donde el banco la cobra; DGII solo interés bancario no-AFI. */
 function commissionApplies(type) {
@@ -902,7 +929,7 @@ function deriveState(monthStr) {
       .filter((x) => x.impact > 0));
   const pendingCents = pending.reduce((s, x) => s + x.impact, 0);
   const expectedIncomeCurrent = data.recurrents.flatMap((r) => r.type !== "income" ? [] :
-    recurrentOccurrencesUntil(r, `${currentMonth}-31`).filter((o) => o.date >= today));
+    recurrentOccurrencesUntil(r, `${currentMonth}-31`).map((o) => ({ ...o, r })));
   const expectedIncomeCurrentCents = expectedIncomeCurrent.reduce((s, o) => s + o.amountCents, 0);
   const futureMonths = [];
   if (monthStr > currentMonth) {
@@ -923,7 +950,7 @@ function deriveState(monthStr) {
     let receivedCents = 0;
     let historicalPaymentsCents = 0;
     for (const m of data.movements) {
-      if (m.debtId !== d.id) continue;
+      if (m.debtId !== d.id || m.date > today) continue;
       const historical = !m.affectsBalance && m.type !== "cashback_pending";
       if (m.type === "loan_received" && (m.affectsBalance || historical)) {
         bal += m.amountCents;
@@ -944,7 +971,7 @@ function deriveState(monthStr) {
     // El monto actual (openingCents) manda en activos: un balanceCents
     // ausente/cero de registros viejos nunca convierte un activo en saldado.
     const basisCents = Math.max(d.originalCents || 0, d.openingCents || 0, receivedCents);
-    const settled = d.status === "settled" || (bal <= 0 && basisCents > 0);
+    const settled = bal <= 0 && basisCents > 0;
     return { ...d, status: settled ? "settled" : "active", historicalPaymentsCents,
       balanceCents: settled ? 0 : Math.max(0, bal) };
   });
@@ -953,7 +980,7 @@ function deriveState(monthStr) {
     if (g.accountId != null) current = balances.get(g.accountId) ?? g.currentCents;
     else {
       for (const m of data.movements) {
-        if (m.affectsBalance && m.goalId === g.id && (m.type === "transfer" || m.type === "income")) current += m.amountCents;
+        if (m.affectsBalance && m.date <= today && m.goalId === g.id && (m.type === "transfer" || m.type === "income")) current += m.amountCents;
         if (m.affectsBalance && m.goalId === g.id && m.type === "reversal" &&
             ["transfer", "income"].includes(m.originalType || "")) current -= reversalPrincipalCents(m);
       }
@@ -1000,7 +1027,7 @@ function deriveState(monthStr) {
       activeDebtCents: debts.filter((d) => d.status !== "settled").reduce((s, d) => s + Math.max(0, d.balanceCents), 0),
       leftCents: isPastMonth ? closingLiquidDopCents
         : monthStr > currentMonth
-          ? liquidDopCents - pendingCents +
+          ? liquidDopCents - pendingCents + expectedIncomeCurrentCents +
             projectedIncome.reduce((s, p) => s + p.amountCents, 0) -
             projected.reduce((s, p) => s + p.impact, 0)
           : liquidDopCents - pendingCents,
@@ -1008,6 +1035,7 @@ function deriveState(monthStr) {
       investedDopCents: isPastMonth ? closingInvestedDopCents : investedDopCents,
       creditDebtDopCents: isPastMonth ? closingCreditDebtDopCents : creditDebtDopCents,
       creditAvailableDopCents: isPastMonth ? closingCreditAvailableDopCents : creditAvailableDopCents,
+      blockedDopCents: accounts.filter((a) => a.currency === "DOP" && a.kind === "blocked").reduce((sum, a) => sum + a.balanceCents, 0),
     },
   };
 }
@@ -1047,8 +1075,9 @@ function cashbackRateBps(acc, concept, categoryName) {
 function syncCashbackPending(purchase) {
   const link = `cashback-for:${purchase.id}`;
   const existing = tables.movements.find((m) => !m._del && m.bankRef === link && m.type === "cashback_pending");
+  const applied = tables.movements.find((m) => !m._del && m.bankRef === link && m.type === "cashback");
   const acc = tables.accounts.find((a) => a.id === purchase.accountId && !a._del);
-  const isCardPurchase = purchase.type === "expense" && acc?.kind === "credit";
+  const isCardPurchase = purchase.type === "expense" && acc?.kind === "credit" && purchase.affectsBalance && purchase.date <= todayDO();
   if (!isCardPurchase || !acc) {
     if (existing) { existing._del = 1; existing.deletedAt = new Date().toISOString(); markChanged("movements", existing); }
     return;
@@ -1071,6 +1100,10 @@ function syncCashbackPending(purchase) {
     note: "Pendiente de acreditación semanal; no suma al disponible todavía",
     currency: acc.currency, source: "manual", confirmedBank: 0, bankRef: link, affectsBalance: 0,
   };
+  if (applied) {
+    if (existing) { existing._del = 1; existing.deletedAt = new Date().toISOString(); markChanged("movements", existing); }
+    return;
+  }
   if (existing) {
     Object.assign(existing, values);
     markChanged("movements", existing);
@@ -1097,6 +1130,9 @@ function assertOriginCovers(type, amountCents, commissionCents, src, replacing) 
 
 function saveMovement(args) {
   const values = { ...args };
+  values.type = normalizeType(values.type);
+  if (!isValidDate(values.date)) throw new Error("Pon una fecha válida.");
+  values.scheduled = values.date > todayDO() ? 1 : 0;
   if (values.amountCents <= 0) throw new Error("Pon un monto mayor que cero.");
   const historicalLoan = Boolean(values.historical) && ["loan_received", "loan_payment"].includes(values.type);
   if (historicalLoan) {
@@ -1167,7 +1203,13 @@ function saveMovement(args) {
   if (values.type === "transfer" && !values.toAccountId && !values.goalId && !values.thirdParty) {
     throw new Error("Elige la cuenta destino o Tercero.");
   }
-  if (["loan_received", "loan_payment"].includes(values.type) && !values.debtId) throw new Error("Elige el préstamo.");
+  if (values.type === "loan_received" && values.newDebtName) {
+    const nd = { id: nextId("debts"), name: values.newDebtName, creditor: values.newDebtName, status: "active",
+      originalCents: 0, openingCents: 0, totalPaidCents: 0, closedDate: "", paymentForm: "", note: "", sort: 99, _del: 0 };
+    tables.debts.push(nd); markChanged("debts", nd); values.debtId = nd.id;
+  }
+  delete values.newDebtName;
+  if (["loan_received", "loan_payment"].includes(values.type) && !values.debtId) throw new Error("Elige el préstamo o crea uno nuevo.");
   const accRows = visible("accounts");
   const srcAcc = accRows.find((a) => a.id === values.accountId);
   const dstAcc = accRows.find((a) => a.id === values.toAccountId);
@@ -1276,6 +1318,21 @@ function deleteRow(table, id) {
       const original = visible("movements").find((m) => m.id === linkedOriginalId);
       if (original) syncCashbackPending(original);
     }
+  } else if (table === "accounts") {
+    // Borrar cuenta borra sus movimientos y recurrentes (ambos lados de
+    // transferencias/pagos): nunca queda un huérfano contando en Salió.
+    for (const m of tables.movements) {
+      if (!m._del && (m.accountId === id || m.toAccountId === id)) {
+        m._del = 1; m.deletedAt = new Date().toISOString(); markChanged("movements", m);
+      }
+    }
+    for (const r of tables.recurrents) {
+      if (!r._del && (r.accountId === id || r.toAccountId === id)) {
+        r._del = 1; r.deletedAt = new Date().toISOString(); markChanged("recurrents", r);
+      }
+    }
+    for (const g of tables.goals) if (!g._del && g.accountId === id) { g.accountId = null; markChanged("goals", g); }
+    row._del = 1; row.deletedAt = new Date().toISOString(); markChanged(table, row);
   } else {
     // Desenlazar lo que apuntaba a esta fila, sin borrar movimientos.
     const linkFields = {
@@ -1303,6 +1360,7 @@ function applyCashback(ids) {
   snapshotForUndo();
   for (const m of targets) {
     m.type = "cashback";
+    m.date = todayDO();
     m.affectsBalance = 1;
     m.confirmedBank = 1;
     m.concept = m.concept.replace("estimado", "aplicado");
@@ -1415,6 +1473,8 @@ function saveRecurrent(args) {
   snapshotForUndo();
   const { id, ...rest } = args;
   const values = { ...rest };
+  if (!isValidDate(values.nextDate)) throw new Error("Pon la próxima fecha del recurrente.");
+  values.everyDays = Math.max(1, Number(values.everyDays) || 30);
   if (values.accountId && values.accountId === values.toAccountId) throw new Error("Origen y destino son la misma cuenta.");
   if (values.type === "card_payment" && !values.toAccountId) throw new Error("Elige la tarjeta que pagas.");
   values.thirdParty = values.type === "transfer" && !values.toAccountId && !values.goalId && values.thirdParty ? 1 : 0;
@@ -1440,11 +1500,13 @@ function saveRecurrent(args) {
   dedupeCategories(); return row.id;
 }
 
-function registerRecurrent(id, date = todayDO()) {
+function registerRecurrent(id, date = todayDO(), opts = {}) {
   const r = tables.recurrents.find((x) => x.id === id && !x._del);
   if (!r) throw new Error("Ese recurrente ya no existe.");
   if (!r.active) throw new Error("Ese recurrente está pausado. Actívalo en el Mapa para registrarlo.");
   if (r.amountCents <= 0) throw new Error("Ese recurrente está en RD$0.00. Ponle un monto antes de registrarlo.");
+  if (!isValidDate(r.nextDate)) throw new Error("Ese recurrente no tiene fecha válida.");
+  if (r.nextDate > date && !opts.early) throw new Error(`Toca el ${dateLabel(r.nextDate)}. Confirma registrar antes si quieres adelantarlo.`);
   snapshotForUndo();
   const ref = `rec:${r.id}:${r.nextDate}`;
   const dup = visible("movements").find((m) => m.bankRef === ref);
@@ -1461,7 +1523,7 @@ function registerRecurrent(id, date = todayDO()) {
     : r.everyDays >= 360 && r.everyDays <= 366 ? 12 : 0;
   const [ay = 2026, am = 1, ad = 1] = r.nextDate.split("-").map(Number);
   let next = r.nextDate;
-  for (let k = 1; k < 600 && next <= date; k++) {
+  for (let k = 1; k < 2; k++) {
     if (monthsStep) {
       const total = ay * 12 + (am - 1) + k * monthsStep;
       const yy = Math.floor(total / 12);
@@ -1473,7 +1535,7 @@ function registerRecurrent(id, date = todayDO()) {
     }
   }
   const row = {
-    id: nextId("movements"), date, type: r.type, amountCents: r.amountCents,
+    id: nextId("movements"), date: r.nextDate <= date ? r.nextDate : date, type: r.type, amountCents: r.amountCents,
     commissionCents: effectiveCommission, accountId: r.accountId, toAccountId: r.toAccountId,
     thirdParty: r.thirdParty ? 1 : 0,
     categoryId: r.categoryId, debtId: r.debtId, goalId: r.goalId, concept: r.name, note: "",
@@ -1523,10 +1585,8 @@ function saveDebt(args) {
 function saveGoal(args) {
   snapshotForUndo();
   const { id, ...values } = args;
-  if (values.accountId != null) {
-    const acc = visible("accounts").find((a) => a.id === values.accountId);
-    if (acc) values.currentCents = accountBalance(acc, visible("movements"));
-  }
+  // Con cuenta vinculada el progreso sale del saldo; la base guardada no
+  // se sobrescribe con ese saldo (evita doble conteo al desvincular/editar).
   if (id) {
     const row = tables.goals.find((g) => g.id === id && !g._del);
     if (!row) throw new Error("Esa meta ya no existe.");
@@ -1552,7 +1612,7 @@ function exportBackupText() {
     },
   }, null, 2);
 }
-function importBackupText(text) {
+function importBackupText(text, mode = "replace") {
   let parsed;
   try { parsed = JSON.parse(text); } catch { throw new Error("Ese archivo no es un respaldo válido."); }
   if (!parsed || parsed.app !== "mis-finanzas" || parsed.version !== 1 || !parsed.tables) {
@@ -1564,8 +1624,13 @@ function importBackupText(text) {
     const ids = new Set(t[name].map((r) => r.id));
     if (ids.size !== t[name].length) throw new Error("Respaldo dañado: ids repetidos.");
   }
+  for (const name of TABLES) for (const r of t[name]) {
+    if (!r || !Number.isInteger(r.id) || r.id <= 0) throw new Error("Respaldo dañado: registro sin id válido.");
+    if (name === "movements") { r.type = normalizeType(r.type); if (!isValidDate(r.date) || !Number.isFinite(r.amountCents)) throw new Error("Respaldo dañado: movimiento inválido."); }
+  }
+  if (typeof pendingClaimUid !== "undefined" && pendingClaimUid) throw new Error("Primero decide si los datos de este teléfono son tuyos.");
   snapshotForUndo();
-  if (FB.user?.uid) setLocalOwner(FB.user.uid); // importación explícita de esta cuenta
+  if (FB.user?.uid) setLocalOwner(FB.user.uid);
   // Importación = lote inicial permitido, marcado como importación en
   // meta/settings. Solo se escriben registros que cambian de verdad:
   // importar el mismo respaldo dos veces no duplica ni reescribe nada.
@@ -1578,7 +1643,7 @@ function importBackupText(text) {
   for (const name of TABLES) {
     const incoming = new Map(t[name].map((r) => [r.id, r]));
     for (const old of tables[name]) {
-      if (!incoming.has(old.id) && !old._del) {
+      if (mode !== "merge" && !incoming.has(old.id) && !old._del) {
         old._del = 1;
         old.deletedAt = new Date().toISOString();
         old._v = (old._v || 0) + 1;
@@ -1617,6 +1682,7 @@ function startBlank() {
     ["Comida", "expense", "#95d5b2"], ["Internet y cel", "expense", "#a8dadc"],
     ["Salud", "expense", "#52e07a"], ["Comisiones", "expense", "#e2e2e2"],
     ["Ocio/viajes", "expense", "#b7e4c7"], ["Transporte", "expense", "#ffd6a5"],
+    ["Cargos extras", "expense", "#e2e2e2"], ["Devoluciones", "income", "#ffe5a3"], ["Familia", "expense", "#f6c6d8"],
   ];
   cats.forEach(([name, kind, color], i) => {
     if (visible("categories").some((c) => norm(c.name) === norm(name))) return;
@@ -1699,7 +1765,7 @@ const FB = {
    sesión borra ese recuerdo y bloquea de inmediato. */
 const SESSION_KEY = "pocima-sesion-v1";
 const savedSession = (() => { try { return JSON.parse(localStorage.getItem(SESSION_KEY) || "null"); } catch { return null; } })();
-const isLocked = () => !FB.user && !savedSession?.uid;
+const isLocked = () => (!FB.user && !savedSession?.uid) || Boolean(localOwner() && savedSession?.uid && !FB.user && localOwner() !== savedSession.uid);
 /* Aislamiento por cuenta: los datos locales tienen dueño (uid). Otra
    cuenta nunca ve ni mezcla datos ajenos: al cambiar, lo del dueño
    anterior se guarda aparte y esta cuenta abre en blanco o con lo suyo.
@@ -1709,7 +1775,7 @@ const OWNER_KEY = "pocima-dueno-v1";
 let pendingClaimUid = "";
 const localOwner = () => { try { return localStorage.getItem(OWNER_KEY) || ""; } catch { return ""; } };
 const setLocalOwner = (uid) => { try { localStorage.setItem(OWNER_KEY, uid || ""); } catch { /* idem */ } };
-const hasLocalData = () => tables.accounts.some((r) => !r._del) || tables.movements.some((r) => !r._del);
+const hasLocalData = () => queue.length > 0 || TABLES.some((t) => tables[t].length > 0);
 function stashLocal(key) {
   try {
     localStorage.setItem(`${STATE_KEY}:${key}`, JSON.stringify(tables));
@@ -1727,8 +1793,15 @@ function loadStash(key) {
   migrateRefunds();
   dedupeCategories();
 }
+function clearTransientState() {
+  undoSnapshot = null; noticeQueue = []; syncNoticeWaiters = []; sheetHtml = "";
+  if (typeof hechizo !== "undefined") hechizo = null;
+  FB.syncGen = (FB.syncGen || 0) + 1;
+}
 function activateUser(user) {
   if (!user?.uid) return;
+  if (FB.lastUid && FB.lastUid !== user.uid) clearTransientState();
+  FB.lastUid = user.uid;
   const owner = localOwner();
   if (owner === user.uid) { pendingClaimUid = ""; prepareMergeForUser(user); return; }
   if (!owner && hasLocalData()) { pendingClaimUid = user.uid; return; } // reclamo explícito
@@ -1815,7 +1888,7 @@ function firestoreAdapter(uid, mods) {
       return snap.exists() ? snap.data() : null;
     },
     async put(table, id, data) {
-      await mods.setDoc(ref(table, id), data);
+      await mods.setDoc(ref(table, id), JSON.parse(JSON.stringify(data)));
     },
     async putMeta(data) {
       await mods.setDoc(ref("meta", "settings"), data, { merge: true });
@@ -1829,7 +1902,7 @@ function firestoreAdapter(uid, mods) {
       for (const table of TABLES) {
         const col = mods.collection(FB.db, "users", uid, table);
         const q = cursorMs > 0
-          ? mods.query(col, mods.where("_serverAt", ">", mods.Timestamp.fromMillis(cursorMs)))
+          ? mods.query(col, mods.where("_serverAt", ">=", mods.Timestamp.fromMillis(cursorMs)))
           : col;
         const snap = await mods.getDocs(q);
         snap.forEach((d) => out.push({ table, id: d.id, data: d.data() }));
@@ -1866,9 +1939,8 @@ async function firebaseLogin(email, password, create) {
   else await mods.signInWithEmailAndPassword(FB.auth, email, password);
 }
 async function firebaseLogout() {
-  if (!FB.auth) return;
-  const mods = await loadFirebase();
-  await mods.signOut(FB.auth);
+  clearTransientState();
+  if (FB.auth) { try { const mods = await loadFirebase(); await mods.signOut(FB.auth); } catch { /* bloqueo local igual */ } }
   FB.user = null;
   FB.adapter = null;
   rememberSession(null);
@@ -1923,13 +1995,15 @@ async function syncNow() {
     }
   }
   FB.syncing = true;
+  const syncGen = FB.syncGen || 0;
+  const adapter = FB.adapter;
   syncDeadlineAt = Date.now() + SYNC_DEADLINE_MS;
   FB.error = "";
   renderSyncStatus();
   let writes = 0;
   try {
     // Bajar lo cambiado y fusionar por registro (gana el más reciente).
-    const remoteDocs = await syncCall(FB.adapter.changedSince(syncCursorMs));
+    const remoteDocs = await syncCall(adapter.changedSince(syncCursorMs));
     let changedLocal = false;
     let maxServerMs = syncCursorMs;
     for (const { table, data } of remoteDocs) {
@@ -1942,7 +2016,7 @@ async function syncNow() {
         tables[table].push(data);
         changedLocal = true;
       } else if (isNewerRecord(data, local)) {
-        Object.assign(local, data);
+        tables[table][tables[table].indexOf(local)] = { ...data, type: table === "movements" ? normalizeType(data.type) : data.type };
         changedLocal = true;
         queue = queue.filter((q) => !(q.table === table && q.id === local.id && (q.version || 0) <= (data._v || 0)));
       } else if (isNewerRecord(local, data)) {
@@ -1960,17 +2034,20 @@ async function syncNow() {
     // Si la cola ya trae meta (importación), esa escritura es la de meta.
     if (queue.some((q) => q.table === "meta")) FB.metaKnown = true;
     if (!FB.metaKnown) {
-      const meta = await syncCall(FB.adapter.getMeta());
+      const meta = await syncCall(adapter.getMeta());
       if (!meta) {
-        await syncCall(FB.adapter.putMeta({ app: "pocima", version: 1, createdAt: new Date().toISOString() }));
+        await syncCall(adapter.putMeta({ app: "pocima", version: 1, createdAt: new Date().toISOString() }));
         writes++;
       }
       FB.metaKnown = true;
     }
     // Subir la cola: un documento por registro cambiado.
+    let opErrors = 0;
     for (const op of [...queue]) {
+      if ((FB.syncGen || 0) !== syncGen) throw new Error("sync-user-changed");
+      try {
       if (op.table === "meta") {
-        await syncCall(FB.adapter.putMeta(op.meta || { app: "pocima", version: 1 }));
+        await syncCall(adapter.putMeta(op.meta || { app: "pocima", version: 1 }));
         writes++;
         queue = queue.filter((q) => q.opId !== op.opId);
         continue;
@@ -1980,10 +2057,10 @@ async function syncNow() {
         queue = queue.filter((q) => q.opId !== op.opId);
         continue;
       }
-      const remote = await syncCall(FB.adapter.get(op.table, op.id));
+      const remote = await syncCall(adapter.get(op.table, op.id));
       if (remote && isNewerRecord(remote, row)) {
         // Sesión vieja: no sobrescribe. Adopta el registro más nuevo.
-        Object.assign(row, remote);
+        tables[op.table][tables[op.table].indexOf(row)] = { ...remote };
         changedLocal = true;
         queue = queue.filter((q) => q.opId !== op.opId);
         continue;
@@ -1993,11 +2070,19 @@ async function syncNow() {
         queue = queue.filter((q) => q.opId !== op.opId);
         continue;
       }
-      await syncCall(FB.adapter.put(op.table, op.id, { ...row, _serverAt: FB.adapter.serverTimestamp() }));
+      await syncCall(adapter.put(op.table, op.id, JSON.parse(JSON.stringify({ ...row, _serverAt: adapter.serverTimestamp() }))));
       writes++;
       queue = queue.filter((q) => q.opId !== op.opId);
+      } catch (opErr) {
+        opErrors++;
+        const queued = queue.find((q) => q.opId === op.opId);
+        if (queued) queued.attempts = (queued.attempts || 0) + 1;
+        if (Date.now() > syncDeadlineAt) break;
+      }
     }
+    if (opErrors && queue.length) throw new Error("sync-partial");
     FB.lastSync = new Date().toLocaleTimeString("es-DO", { hour: "numeric", minute: "2-digit" });
+    try { localStorage.setItem(`pocima-last-sync:${FB.user?.uid || ""}`, FB.lastSync); } catch { /* idem */ }
     FB.error = "";
     syncRetryDelay = 0;
     if (FB.pendingMergeUid) {
@@ -2041,7 +2126,8 @@ function syncStateLabel() {
   if (FB.error) return "Error de sincronización";
   if (FB.syncing) return "Sincronizando…";
   if (queue.length) return "Pendiente";
-  return "Sincronizado";
+  const last = FB.lastSync || (() => { try { return localStorage.getItem(`pocima-last-sync:${FB.user?.uid || ""}`) || ""; } catch { return ""; } })();
+  return last ? `Sincronizado ${last}` : "Sincronizado";
 }
 function renderSyncStatus() {
   const el = $("#sync-status");
@@ -2058,7 +2144,7 @@ function syncStatusHtml() {
       : label === "Pendiente"
       ? `${email ? `${email} · ` : ""}${queue.length} cambio${queue.length === 1 ? "" : "s"} por subir${navigator.onLine ? "" : " · sin conexión"}.`
       : `${FB.lastSync ? `${FB.lastSync} · ` : ""}${email}`;
-  const retry = label !== "Sincronizado" && label !== "Sincronizando…"
+  const retry = !label.startsWith("Sincronizado") && label !== "Sincronizando…"
     ? ` <button type="button" class="btn-soft" style="padding:.3rem .8rem;min-height:2.25rem" data-action="sync-now">Reintentar</button>`
     : "";
   return `<b>${label}</b>${detail ? ` · ${detail}` : ""}${retry}`;
@@ -2066,7 +2152,7 @@ function syncStatusHtml() {
 function offlineBannerHtml() { return ""; }
 /* Gancho mínimo de integración/pruebas: permite conectar un adaptador
    (Firestore real o simulado local) sin tocar la lógica de sincronización. */
-window.PocimaSync = {
+window.PocimaSync = (location.hostname === "localhost" || location.hostname === "127.0.0.1" || location.protocol === "file:") ? {
   setAdapter(adapter, user) {
     FB.adapter = adapter;
     FB.configured = true;
@@ -2087,7 +2173,7 @@ window.PocimaSync = {
     syncCursorMs = 0;
     try { localStorage.removeItem(SYNC_CURSOR_KEY); if (syncCursorUid) localStorage.removeItem(`${SYNC_CURSOR_KEY}:${syncCursorUid}`); } catch { /* idem */ }
   },
-};
+} : undefined;
 
 /* ---------- Hechizo lector (PDF.js + OCR en el cliente) ----------
    El PDF o la imagen se leen en el teléfono y NO se guardan. La vista
@@ -2179,11 +2265,11 @@ function suggestCategoryName(concept, type, direction) {
     ["Internet y cel", /(claro|altice|internet|telefono|celular|recarga|viva|wind|telecable|fibra|edesur|edenorte|edeeste|electricidad|caasd|inapa|telecom)/],
     ["Salud", /(farmacia|medico|clinica|hospital|laboratorio|salud|dental|odontolog|optica|seguro medico|gmp|carol|los hidalgos|homs|cedimat)/],
     ["Colegio", /\b(colegio|escuela|matricula|uniforme|libro escolar|utiles|universidad|uapa|intec|pucmm|uasd)\b/],
-    ["Comida", /(supermarket|supermercado|minimarket|colmado|mercado|comida|restaurante|pizzeria|burger|pollo|carne|panaderia|cafeteria|delivery|pedidosya|uber eats|bravo|jumbo|sirena|ole|plaza lama|pricesmart|nacional|pola|zaglul|iberia|carrefour|mcdonald|kfc|wendy|domino|pizza hut|starbucks)/],
+    ["Comida", /(supermarket|supermercado|minimarket|colmado|mercado|comida|restaurante|pizzeria|burger|pollo|carne|panaderia|cafeteria|delivery|pedidosya|uber eats|bravo|jumbo|sirena|\bole\b|plaza lama|pricesmart|nacional|pola|zaglul|iberia|carrefour|mcdonald|kfc|wendy|domino|pizza hut|starbucks)/],
     ["Chucherías", /(chucheria|dulce|helado|snack|galleta|chocolate|refresco|bon|helados)/],
     ["Temu/compras personales", /(temu|shein|amazon|ebay|aliexpress|compra personal|tienda|mall|ropa|zapato|bolso|ikea|corripio|la sirena|multicentro|cuesta|jumbo hogar)/],
     ["Ocio/viajes", /(roblox|garena|minecraft|patreon|netflix|spotify|youtube|disney|hbo|max|cine|juego|viaje|hotel|vuelo|airbnb|ocio|steam|playstation|xbox|nintendo|apple|google|paypal)/],
-    ["Transporte", /(uber|didi|taxi|gasolina|combustible|peaje|transporte|bus|metro|parqueo|shell|texaco|total energies|sunix|next|esso|isla)/],
+    ["Transporte", /(uber|didi|taxi|gasolina|combustible|peaje|transporte|\bbus\b|metro|parqueo|shell|texaco|total energies|sunix|next|esso|isla)/],
     ["Familia", /\b(familia|mama|papa|abuela|tio|tia|hermano|hermana)\b/],
     ["Cargos extras", /(cargo extra|mora|penalidad|multa|recargo)/],
   ];
@@ -2744,7 +2830,8 @@ function parseAfiStatement(text) {
   };
 }
 function coherentRow(row) {
-  const cleaned = cleanImportConcept(row.concept);
+  if (row.conceptTouched) { row.concept = String(row.concept || "").trim().slice(0,160); }
+  const cleaned = row.conceptTouched ? { concept: row.concept, reference: "", note: "" } : cleanImportConcept(row.concept);
   if (cleaned.concept) row.concept = cleaned.concept;
   if (!row.reference && cleaned.reference) row.reference = cleaned.reference;
   if (cleaned.note && !(row.note || "").includes(cleaned.note)) {
@@ -3473,13 +3560,7 @@ function buildImportPreview(extracted, sourceKind) {
       const last4s = [...String(r.concept).matchAll(/\b(\d{4})\b/g)].map((m) => m[1]);
       return data.accounts.find((a) => a.id !== suggested?.id && a.last4 && last4s.includes(a.last4)) ||
         data.accounts.find((a) => a.id !== suggested?.id && norm(a.name).length > 3 && hay.includes(norm(a.name))) ||
-        data.accounts.find((a) => {
-          if (a.id === suggested?.id) return false;
-          const bank = norm(a.bank || a.name);
-          if (!bank || !hay.includes(bank.split(" ")[0])) return false;
-          const sameBank = data.accounts.filter((x) => x.id !== suggested?.id && norm(x.bank || x.name).startsWith(bank.split(" ")[0]));
-          return sameBank.length === 1 && (r.type !== "card_payment" || a.kind === "credit");
-        }) || null;
+        null;
     };
     if (["transfer", "card_payment"].includes(r.type) && r.direction === "credit") sourceOwn = ownFromText();
     if (["transfer", "card_payment"].includes(r.type) && r.direction === "debit") {
@@ -4149,6 +4230,16 @@ function movementListHtml(movs, data, emptyText) {
     </details>`;
   }).join("")}</div>`;
 }
+function monthNavHtml() {
+  const [y,m] = month.split("-").map(Number);
+  const months = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
+  return `<div class="month-nav" style="display:flex;gap:.35rem;align-items:center;flex-wrap:wrap">
+    <button type="button" class="btn-soft" aria-label="Mes anterior" data-action="month" data-delta="-1">${icon("chevL",18)}</button>
+    <select class="input" id="month-select" aria-label="Mes" style="width:auto">${months.map((n,i)=>`<option value="${i+1}" ${m===i+1?"selected":""}>${n}</option>`).join("")}</select>
+    <select class="input" id="year-select" aria-label="Año" style="width:auto">${Array.from({length:15},(_,i)=>y-7+i).map((yy)=>`<option value="${yy}" ${yy===y?"selected":""}>${yy}</option>`).join("")}</select>
+    <button type="button" class="btn-soft" aria-label="Mes siguiente" data-action="month" data-delta="1">${icon("chevR",18)}</button>
+    <button type="button" class="btn-soft" data-action="month-today">Hoy</button></div>`;
+}
 function upcomingHtml(data) {
   const horizonMonth = shiftMonth(data.today.slice(0, 7), 1);
   const items = data.recurrents
@@ -4187,6 +4278,8 @@ function upcomingHtml(data) {
     <p class="card-title" style="justify-content:space-between"><span>${icon("clock", 22)} Lo que viene</span>
       <span class="small dim" style="font-weight:500">hasta ${monthNameOnly(horizonMonth)}</span></p>
     ${items.length === 0 ? `<p class="small dim" style="margin-top:.5rem">Sin compromisos hasta ${monthNameOnly(horizonMonth)}.</p>` : ""}
+    ${(() => { const cur=data.today.slice(0,7); const buckets=[["Vencido",events.filter(e=>e.date<data.today)],["Este mes",events.filter(e=>e.date>=data.today&&e.date.startsWith(cur))],["Mes siguiente",events.filter(e=>e.date.startsWith(horizonMonth))]];
+      return buckets.filter(([,l])=>l.length).map(([label,l])=>`<details class="fold"><summary class="fold-head"><span>${label} · ${l.length}</span><span>${fmt(l.reduce((sum,e)=>sum+(e.r.type==="income"?-e.amountCents:recurrentTotalCents(e.r,e.amountCents,accById)),0))}</span><span class="fold-arrow">▾</span></summary><p class="tiny dim">${l.map(e=>`${dateLabel(e.date)} ${esc(e.r.name)} ${fmt(e.amountCents)}`).join(" · ")}</p></details>`).join(""); })()}
     ${groups.map(({ kind, list }) => `<details ${foldAttrs(`viene-${kind}`)}><div class="up-group">
       <summary class="up-head fold-head"><span>${RECURRENT_KIND_LABEL[kind]}</span><span>${fmt(list.reduce((s, r) => s + (totalById.get(r.id) || 0), 0))}</span><span class="fold-arrow" aria-hidden="true">▾</span></summary>
       ${list.map((r) => {
@@ -4225,15 +4318,12 @@ function calderoHtml(data) {
   return `<section>
     <div class="row-between">
       <p class="month-label">${monthLabel(month)}${month > currentMonth ? " · proyección" : month < currentMonth ? " · historial" : ""}</p>
-      <div class="month-nav">
-        <button type="button" class="btn-soft" aria-label="Mes anterior" data-action="month" data-delta="-1">${icon("chevL", 18)}</button>
-        <button type="button" class="btn-soft" aria-label="Mes siguiente" data-action="month" data-delta="1">${icon("chevR", 18)}</button>
-      </div>
+      ${monthNavHtml()}
     </div>
     <div class="hero">
       <p class="kicker">${icon("sparkle", 18)} Te queda</p>
       <p class="left ${s.leftCents < 0 ? "neg" : ""}">${fmt(s.leftCents)}</p>
-      ${month === currentMonth && s.pendingCount > 0 ? `<p class="small dim" style="margin-top:.5rem">Líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} vencidos/este mes (${fmt(s.pendingCents)})${s.expectedIncomeCurrentCents > 0 ? ` · sin contar entra ${fmt(s.expectedIncomeCurrentCents)} · con eso ${fmt(s.leftCents + s.expectedIncomeCurrentCents)}` : ""}</p>` : ""}
+      ${month === currentMonth && (s.pendingCount > 0 || s.expectedIncomeCurrentCents > 0) ? `<p class="small dim" style="margin-top:.5rem">Líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} vencidos/este mes (${fmt(s.pendingCents)})${s.expectedIncomeCurrentCents > 0 ? ` · sin contar entra ${fmt(s.expectedIncomeCurrentCents)} · con eso ${fmt(s.leftCents + s.expectedIncomeCurrentCents)}` : ""}</p>` : ""}
       ${month > currentMonth ? `<p class="small dim" style="margin-top:.5rem">Líquido + entra ${fmt(s.projectedIncomeCents)} − compromisos ${fmt(s.pendingCents + s.projectedPendingCents)}</p>` : ""}
       <div class="flow-grid">
         <button type="button" class="flow in" data-action="goto" data-tab="movimientos" data-flow="in">
@@ -4248,6 +4338,7 @@ function calderoHtml(data) {
         <div class="mini"><p class="dim">Líquido</p><p class="v">${fmt(s.liquidDopCents)}</p></div>
         <div class="mini"><p class="dim">Invertido</p><p class="v">${fmt(s.investedDopCents)}</p></div>
         <div class="mini"><p class="dim">Deuda tarjeta</p><p class="v">${fmt(s.creditDebtDopCents)}</p><p class="sub">disp. ${fmt(s.creditAvailableDopCents)}</p></div>
+        ${s.blockedDopCents > 0 ? `<div class="mini"><p class="dim">Bloqueado</p><p class="v">${fmt(s.blockedDopCents)}</p></div>` : ""}
       </div>
     </div>
     <button type="button" class="btn-gold btn-big" style="margin-top:1rem" data-action="open-hechizo">${icon("wand", 26)} Hechizo lector · PDF o imagen</button>
@@ -4307,6 +4398,7 @@ function backupBoxHtml() {
       <button type="button" class="btn-soft" data-action="export-backup">${icon("download", 20)} Exportar</button>
       <button type="button" class="btn-soft" data-action="import-backup-ask">${icon("upload", 20)} Importar</button>
     </div>
+    <p class="tiny dim" style="margin-top:.5rem">Al importar eliges: <b>Reemplazar</b> todo o <b>Fusionar</b> sin borrar lo actual. Podrás deshacer.</p>
     <input type="file" id="backup-file" accept=".json,application/json" class="hidden" aria-label="Elegir archivo de respaldo">
     <div id="backup-pending"></div>
   </section>`;
@@ -4317,6 +4409,7 @@ function cofresHtml(data) {
       <button type="button" class="btn-gold" data-action="new-account">${icon("plus", 18)} Cuenta</button></div>
     ${syncBoxHtml()}
     ${data.accounts.length > 6 ? `<details ${foldAttrs("cofres-cuentas")}><summary class="section-head fold-head"><h3>${icon("chest", 20)} Cuentas · ${data.accounts.length}</h3><span class="fold-arrow">▾</span></summary>` : ""}
+    ${data.accounts.length === 0 ? `<p class="empty">Sin cuentas todavía · crea la primera con Cuenta.</p>` : ""}
     <div class="cards">
       ${data.accounts.map((a) => `<article class="card" style="background:${esc(a.color || "#f6c6d8")}">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:.5rem">
@@ -4335,6 +4428,7 @@ function cofresHtml(data) {
              <p class="big-amt">${fmt(Math.max(0, a.availableCents), a.currency)}</p>
              ${creditLimitInfoHtml(a)}`
           : `<p class="big-amt" style="margin-top:.5rem">${fmt(a.balanceCents, a.currency)}</p>`}
+        ${a.kind === "blocked" ? `<p class="small" style="margin-top:.25rem">${a.blockedUntilDate ? (a.blockedUntilDate <= data.today ? `Fecha cumplida (${dateLabel(a.blockedUntilDate)}) · revisa si ya se liberó` : `Bloqueado hasta ${dateLabel(a.blockedUntilDate)}`) : "Bloqueado · sin fecha de liberación"}</p>` : ""}
         ${a.quotaDate && a.unitsMicro > 0 ? `<p class="small" style="opacity:.8;margin-top:.25rem">${a.unitsMicro / 1e6} cuotas · cuota ${dateLabel(a.quotaDate)}</p>` : ""}
         ${a.interestGrossEstimateCents > 0 ? `<p class="small" style="margin-top:.25rem">Interés/mes ${fmt(a.interestGrossEstimateCents, a.currency)} − DGII ${fmt(a.interestTaxEstimateCents, a.currency)} = <b>${fmt(a.interestNetEstimateCents, a.currency)}</b></p>` : ""}
         <button type="button" class="chip" style="margin-top:.75rem" data-action="movement-for-account" data-id="${a.id}">${icon("plus", 16)} Movimiento</button>
@@ -4358,7 +4452,7 @@ function libroHtml(data) {
     m.date.startsWith(month) &&
     (libFilter.type === "all" || (libFilter.type.startsWith("flow-") ? flowMatch(m) : m.type === libFilter.type)) &&
     (libFilter.account === "all" || m.accountId === Number(libFilter.account) || m.toAccountId === Number(libFilter.account)) &&
-    (!libFilter.query || `${m.concept} ${m.note}`.toLowerCase().includes(libFilter.query.toLowerCase())));
+    (!libFilter.query || norm(`${m.concept} ${m.note} ${TYPE_LABEL[m.type] || ""} ${data.accounts.find(a=>a.id===m.accountId)?.name || ""} ${data.categories.find(c=>c.id===m.categoryId)?.name || ""} ${m.amountCents/100}`).includes(norm(libFilter.query))));
   return `<section>
     <div class="row-between" style="flex-wrap:wrap"><h2>${icon("book", 26)} Libro</h2>
       <div style="display:flex;gap:.5rem">
@@ -4366,7 +4460,7 @@ function libroHtml(data) {
         <button type="button" class="btn-gold" data-action="new-movement">${icon("plus", 18)} Añadir</button>
       </div></div>
     <div class="filters">
-      <label class="field"><span>Mes</span><input class="input" type="month" id="lib-month" aria-label="Mes" value="${month}"></label>
+      <div class="field"><span>Mes</span>${monthNavHtml()}</div>
       <label class="field"><span>${icon("search", 15)} Buscar</span><input class="input" id="lib-query" aria-label="Buscar movimiento" value="${esc(libFilter.query)}" placeholder="Concepto…"></label>
       <label class="field"><span>${icon("filter", 15)} Tipo</span>
         <select class="input" id="lib-type" aria-label="Filtrar por tipo">
@@ -4381,6 +4475,7 @@ function libroHtml(data) {
           ${data.accounts.map((a) => `<option value="${a.id}" ${libFilter.account === String(a.id) ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
         </select></label>
     </div>
+    ${(libFilter.query || libFilter.type !== "all" || libFilter.account !== "all") ? `<p class="small" style="margin:.5rem 0">Filtro activo: ${esc([libFilter.type!=="all"?libFilter.type:"",libFilter.account!=="all"?"cuenta":"",libFilter.query?`“${libFilter.query}”`:""].filter(Boolean).join(" · "))} · ${movs.length} movimientos <button type="button" class="btn-soft" data-action="clear-lib-filter">Limpiar</button></p>` : ""}
     ${movementListHtml(movs, data, libFilter.query || libFilter.type !== "all" || libFilter.account !== "all"
       ? "Sin resultados con ese filtro." : `Sin movimientos en ${monthNameOnly(month)}.`)}
   </section>`;
@@ -4415,9 +4510,11 @@ function mapaHtml(data) {
   }
   const expectedByCat = new Map();
   for (const r of data.recurrents) {
-    if (r.type !== "income" || r.categoryId == null || !r.active) continue;
-    const occ = recurrentOccurrenceInMonth(r, month);
-    if (occ) { expectedByCat.set(r.categoryId, (expectedByCat.get(r.categoryId) ?? 0) + occ.amountCents); continue; }
+    if (r.type !== "income" || !r.active) continue;
+    const catKey = r.categoryId ?? 0;
+    const occs = recurrentOccurrencesUntil(r, `${month}-31`).filter((o) => o.date.startsWith(month));
+    if (occs.length) { expectedByCat.set(catKey, (expectedByCat.get(catKey) ?? 0) + occs.reduce((sum,o)=>sum+o.amountCents,0)); continue; }
+    if (r.categoryId == null) continue;
     const monthsStep = r.everyDays >= 28 && r.everyDays <= 31 ? 1
       : r.everyDays >= 59 && r.everyDays <= 62 ? 2
       : r.everyDays >= 360 && r.everyDays <= 366 ? 12 : 0;
@@ -4451,7 +4548,7 @@ function mapaHtml(data) {
     return isPast ? base + (historyByCat.get(c.id) ?? 0) : base;
   };
   const totalReceived = incomeCats.reduce((s, c) => s + doneOf(c), 0);
-  const totalExpected = incomeCats.reduce((s, c) => s + (expectedByCat.get(c.id) ?? 0), 0);
+  const totalExpected = [...expectedByCat.values()].reduce((s, v) => s + v, 0);
   const totalSpent = expenseCats.reduce((s, c) => s + doneOf(c), 0);
   const totalLimit = expenseCats.reduce((s, c) => s + c.budgetCents + (extraByCat.get(c.id)?.cents ?? 0), 0);
   const currentMonth = data.today.slice(0, 7);
@@ -4482,13 +4579,11 @@ function mapaHtml(data) {
   const accName = (id) => data.accounts.find((a) => a.id === id)?.name || "";
   return `<section>
     <div class="row-between"><h2>${icon("map", 26)} Mapa del mes</h2>
-      <div class="month-nav">
-        <button type="button" class="btn-soft" aria-label="Mes anterior" data-action="month" data-delta="-1">${icon("chevL", 18)}</button>
-        <button type="button" class="btn-soft" aria-label="Mes siguiente" data-action="month" data-delta="1">${icon("chevR", 18)}</button>
-      </div></div>
+      ${monthNavHtml()}</div>
     <p class="bold" style="margin-bottom:1rem"><span>${monthLabel(month)}</span> <span class="dim" style="font-weight:500">· ${monthTag}</span></p>
     <details ${foldAttrs("mapa-ingresos")}><summary class="section-head fold-head" style="margin-top:0"><h3>${icon("income", 20)} Ingresos esperados</h3><span class="small dim">${isPast ? "recibido con historial / esperado" : "recibido sin historial / esperado"}</span><span class="fold-arrow">▾</span></summary>
-    <div class="grid-gap">${incomeCats.map(renderCategory).join("")}</div>
+    <div class="grid-gap">${incomeCats.map(renderCategory).join("")}${(expectedByCat.get(0) ?? 0) > 0 ? `<div class="cat"><p class="bold">Sin categoría</p><p class="small right bold">${fmt(expectedByCat.get(0))} esperado</p></div>` : ""}</div>
+    ${incomeCats.length === 0 ? `<p class="empty">Sin categorías de ingreso todavía.</p>` : ""}
     ${(totalExpected > 0 || totalReceived > 0) ? `<p class="total-line">Total ${fmt(totalReceived)}${totalExpected > 0 ? ` / ${fmt(totalExpected)}` : ""}</p>` : ""}</details>
     <details ${foldAttrs("mapa-presupuesto")}><summary class="section-head fold-head"><h3>${icon("tag", 20)} Presupuesto de gastos</h3><span class="small dim">${isPast ? "gastado con historial / límite" : "gastado sin historial / límite"}</span><span class="fold-arrow">▾</span></summary>
     <button type="button" class="btn-soft" data-action="new-category" style="margin-bottom:.5rem">${icon("plus", 16)} Categoría</button>
@@ -4521,6 +4616,7 @@ function mapaHtml(data) {
             ${!r.active || r.amountCents <= 0 || blocks ? "disabled" : ""}>
             ${!r.active ? "Pausado" : r.amountCents <= 0 ? "Sin monto"
               : blocks && src ? `${esc(shortAccountName(src.name))} no alcanza`
+              : r.nextDate > data.today ? `Toca el ${dateLabel(r.nextDate)} · registrar antes`
               : `Registrar ${fmt(r.amountCents + effCommission)}`}
           </button>
         </div>`;
@@ -4543,6 +4639,7 @@ function tesoroHtml(data) {
         <button type="button" class="btn-gold" data-action="new-goal">${icon("target", 18)} Meta</button>
       </div></div>
     ${data.goals.length > 3 ? `<details ${foldAttrs("tesoro-metas")}><summary class="section-head fold-head"><h3>${icon("target", 20)} Metas · ${data.goals.length}</h3><span class="fold-arrow">▾</span></summary>` : ""}
+    ${data.goals.length === 0 ? `<p class="empty">Sin metas todavía · crea una con Meta.</p>` : ""}
     <div class="cards" style="margin-top:0">
       ${data.goals.map((g) => {
         const pct = g.targetCents > 0 ? Math.min(100, (g.currentComputedCents / g.targetCents) * 100) : 0;
@@ -4555,7 +4652,7 @@ function tesoroHtml(data) {
             </div>
           </div>
           <p class="big-amt">${fmt(g.currentComputedCents)}</p>
-          <p class="small" style="opacity:.8">${g.targetCents > 0 ? `${pct.toFixed(1)}% de ${fmt(g.targetCents)} · ` : ""}${g.monthlyCents > 0 ? `aporte ${fmt(g.monthlyCents)}/mes` : ""}</p>
+          <p class="small" style="opacity:.8">${g.targetCents > 0 ? `${pct.toFixed(1)}% de ${fmt(g.targetCents)} · ` : "Sin meta de monto · "}${g.monthlyCents > 0 ? `aporte ${fmt(g.monthlyCents)}/mes · ` : ""}${g.accountId != null ? `progreso = saldo de ${esc(data.accounts.find(a=>a.id===g.accountId)?.name || "la cuenta vinculada")}` : "progreso = aportes registrados"}</p>
           ${g.targetCents > 0 ? `<div class="bar" style="background:rgba(255,255,255,.7)"><div style="width:${pct}%;background:var(--petrol)"></div></div>` : ""}
           <button type="button" class="chip" style="margin-top:.75rem" data-action="contribute-goal" data-id="${g.id}">${icon("plus", 16)} Aportar</button>
         </article>`;
@@ -4574,7 +4671,7 @@ function tesoroHtml(data) {
           ${creditLimitInfoHtml(a)}
           ${pending.length ? `<div class="grid-gap" style="margin-top:.75rem"><p class="small bold">Cashback pendiente</p>
             ${[...byWeek.entries()].map(([week, list]) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;background:rgba(255,255,255,.8);border-radius:1rem;padding:.5rem .75rem" class="small">
-              <span>${esc(week)} · <b>${fmt(list.reduce((s, m) => s + m.amountCents, 0), a.currency)}</b></span>
+              <span>${esc(week)}${list.some(m=>daysBetween(m.date,data.today)>14) ? " · revisar, es viejo" : ""} · <b>${fmt(list.reduce((s, m) => s + m.amountCents, 0), a.currency)}</b></span>
               <button type="button" class="btn-gold" style="padding:.4rem .8rem;min-height:2.25rem" data-action="apply-cashback" data-ids="${list.map((m) => m.id).join(",")}" aria-label="Marcar cashback acreditado ${esc(week)}">Ya se acreditó</button>
             </div>`).join("")}</div>` : ""}
           <button type="button" class="btn-gold btn-block" style="margin-top:.75rem" data-action="pay-card" data-id="${a.id}">Registrar pago</button>
@@ -4600,6 +4697,7 @@ function tesoroHtml(data) {
         </div>
         ${settled ? "" : `<button type="button" class="btn-gold btn-block" style="margin-top:.5rem" data-action="pay-debt" data-id="${d.id}">Registrar pago</button>`}
         ${settled ? "" : `<button type="button" class="btn-soft btn-block" style="margin-top:.5rem" data-action="pay-debt-historical" data-id="${d.id}">Abono histórico ya pagado</button>`}
+        <button type="button" class="btn-soft btn-block" style="margin-top:.5rem" data-action="receive-debt" data-id="${d.id}">Recibir / aumentar</button>
       </div>`;}).join("")}
     </div></details>
   </section>`;
@@ -4638,12 +4736,13 @@ function lockHtml() {
   </section>`;
 }
 function claimHtml() {
+  const counts = TABLES.map((t) => `${tables[t].filter(r=>!r._del).length} ${t}`).join(" · ");
   return `<section class="welcome">
     <img src="icon-192.png" alt="Pócima">
     <h2 style="font-size:1.5rem;font-weight:800;margin-top:.75rem">Datos en este teléfono</h2>
-    <p class="dim" style="margin:.5rem 0 1rem">Hay datos guardados sin cuenta. No se asignan solos a tu cuenta nueva.</p>
+    <p class="dim" style="margin:.5rem 0 1rem">Entraste como ${esc(FB.user?.email || "tu cuenta")}. Hay datos sin dueño (${esc(counts)}). <b>Reclamar</b> los sube a esta cuenta sin duplicar. <b>Empezar en blanco</b> los guarda aparte y no los mezcla.</p>
     <div class="form">
-      <button type="button" class="btn-gold btn-block" data-action="claim-data">Son míos · reclamarlos</button>
+      <button type="button" class="btn-gold btn-block" data-action="claim-data">Son míos · reclamarlos para ${esc(FB.user?.email || "esta cuenta")}</button>
       <button type="button" class="btn-soft btn-block" data-action="claim-blank">No son míos · empezar en blanco</button>
       <button type="button" class="btn-soft btn-block" data-action="logout">Cerrar sesión</button>
     </div>
@@ -4712,11 +4811,13 @@ function openMovementForm(preset = {}) {
   movementPreset = preset;
   const data = deriveState(month);
   const p = preset;
+  const draftKey = `pocima-borrador-v2:${localOwner() || "local"}:${p.type || "expense"}`;
   const draft = (() => {
     if (p.id || p.toAccountId != null || p.goalId != null || p.accountId != null || p.concept) return null;
     try {
-      const raw = localStorage.getItem("pocima-borrador-movimiento");
-      return raw ? JSON.parse(raw) : null;
+      const raw = localStorage.getItem(draftKey);
+      const d = raw ? JSON.parse(raw) : null;
+      return d && d.type === (p.type || "expense") ? d : null;
     } catch { return null; }
   })();
   const type = draft?.type || p.type || "expense";
@@ -4748,7 +4849,7 @@ function openMovementForm(preset = {}) {
   const taxPctInit = draft?.interestTaxPct ??
     numValue((p.interestTaxBps ?? accountTaxBps(srcInit)) / 100);
   const cats = data.categories.filter((c) => type === "reversal" ? true
-    : ["income", "interest", "cashback", "cashback_pending"].includes(type) ? c.kind === "income" : c.kind === "expense");
+    : categoryKindForType(type) ? c.kind === categoryKindForType(type) : true);
   const originalOptions = data.movements
     .filter((m) => !["reversal", "cashback_pending"].includes(m.type) && m.id !== p.id)
     .slice(0, 200)
@@ -4759,7 +4860,7 @@ function openMovementForm(preset = {}) {
       ${draft?.amount || draft?.concept ? `<p class="warn-box" style="display:flex;justify-content:space-between">Borrador recuperado.
         <button type="button" class="bold" style="border:0;background:transparent;color:var(--petrol);text-decoration:underline" data-action="discard-draft">Descartar</button></p>` : ""}
       ${field("Tipo", `<select class="input" name="type" aria-label="Tipo de movimiento" id="mov-type">
-        ${Object.entries(TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${type === k ? "selected" : ""}>${v}</option>`).join("")}</select>`)}
+        ${Object.entries(TYPE_LABEL).filter(([k]) => k !== "cashback_pending" || type === k).map(([k, v]) => `<option value="${k}" ${type === k ? "selected" : ""}>${v}</option>`).join("")}</select>`)}
       <div class="cols2">
         <div id="mov-amount-wrap">${field("Monto (RD$)", `<input class="input" name="amount" aria-label="Monto" inputmode="decimal" placeholder="0.00" value="${esc(amountInit ? (draft?.amount ?? toInput(p.amountCents)) : "")}">`)}</div>
         <div id="mov-commission-wrap" class="${commissionApplies(type) || type === "reversal" ? "" : "hidden"}">
@@ -4795,12 +4896,13 @@ function openMovementForm(preset = {}) {
         ${field("Préstamo/deuda", `<select class="input" name="debtId" aria-label="Préstamo">
           <option value="">Elige…</option>
           ${data.debts.map((d) => `<option value="${d.id}" ${String(draft?.debtId ?? p.debtId ?? "") === String(d.id) ? "selected" : ""}>${esc(d.name)} · ${fmt(d.balanceCents)}</option>`).join("")}</select>`)}
+        ${type === "loan_received" ? field("O préstamo nuevo", `<input class="input" name="newDebtName" aria-label="Nombre del préstamo nuevo" placeholder="Ej. Tío Camilo" value="${esc(draft?.newDebtName ?? "")}">`) : ""}
       </div>
       <div id="mov-historical-wrap" class="${["loan_received", "loan_payment"].includes(type) ? "" : "hidden"}">
         <label class="field"><span>Histórico</span>
-          <span style="display:flex;gap:.5rem;align-items:center"><input type="checkbox" name="historical" id="mov-historical" ${p.historical || (p.id && !p.affectsBalance && ["loan_received","loan_payment"].includes(type)) ? "checked" : ""}>
+          <span style="display:flex;gap:.5rem;align-items:center"><input type="checkbox" name="historical" id="mov-historical" ${draft?.historical || p.historical || (p.id && !p.affectsBalance && ["loan_received","loan_payment"].includes(type)) ? "checked" : ""}>
           Ya ocurrió antes · no toca cuentas ni saldos de hoy</span></label>
-        <p class="note-box">Sin cuenta obligatoria. No cuenta como gasto/ingreso de hoy; solo baja el préstamo.</p>
+        <p class="note-box">${type === "loan_received" ? "Préstamo recibido: entra a tu cuenta y sube la deuda; no es ingreso. Histórico: sube la deuda sin tocar cuentas de hoy." : "Pago de préstamo: sale de tu cuenta y baja la deuda; no es gasto nuevo. Histórico: baja la deuda sin tocar cuentas de hoy."}</p>
       </div>
       ${field("Categoría", `<select class="input" name="categoryId" aria-label="Categoría" id="mov-category">
         <option value="">Sin categoría</option>
@@ -4899,8 +5001,7 @@ function openMovementForm(preset = {}) {
       if (sel) {
         const cur = sel.value;
         const list = data.categories.filter((c) => t0 === "reversal" ? true
-          : ["income", "interest", "cashback", "cashback_pending"].includes(t0)
-            ? c.kind === "income" : c.kind === "expense");
+          : categoryKindForType(t0) ? c.kind === categoryKindForType(t0) : true);
         sel.innerHTML = `<option value="">Sin categoría</option>` +
           list.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
         sel.value = list.some((c) => String(c.id) === cur) ? cur : "";
@@ -4953,6 +5054,8 @@ function openMovementForm(preset = {}) {
     if (t === "interest" && src && !isBankInterestAccount(src)) {
       html += `<p class="note-box">Sin DGII.</p>`;
     }
+    if (form.elements.date?.value > todayDO()) html += `<p class="note-box">Programado: no baja el saldo de hoy hasta esa fecha.</p>`;
+    if (p.goalId && src && dst && src.id === dst.id) html += `<p class="note-box">Aportar desde la misma cuenta vinculada no mueve dinero: el progreso ya es su saldo. Elige otra cuenta origen.</p>`;
     $("#mov-commission-note").innerHTML = html;
     $("#mov-dest-wrap").classList.toggle("hidden", !["transfer", "card_payment"].includes(t));
     $("#mov-debt-wrap").classList.toggle("hidden", !["loan_received", "loan_payment"].includes(t));
@@ -4969,9 +5072,9 @@ function openMovementForm(preset = {}) {
       const fd = new FormData(form);
       try {
         if (fd.get("amount") || fd.get("concept")) {
-          localStorage.setItem("pocima-borrador-movimiento",
+          localStorage.setItem(draftKey,
             JSON.stringify({ ...Object.fromEntries(fd.entries()), _commissionTouched: commissionTouched ? 1 : 0 }));
-        } else localStorage.removeItem("pocima-borrador-movimiento");
+        } else localStorage.removeItem(draftKey);
       } catch { /* sin almacenamiento: el formulario sigue */ }
     }
   });
@@ -4998,7 +5101,7 @@ function openMovementForm(preset = {}) {
     if (typeVal === "transfer" && !toAccountId && !p.goalId && !isThird) return err("Elige la cuenta destino o Tercero.");
     if (accountId && accountId === toAccountId) return err("Origen y destino son la misma cuenta.");
     if (!fd.get("date")) return err("Pon la fecha.");
-    if (["loan_received", "loan_payment"].includes(typeVal) && !fd.get("debtId")) return err("Elige el préstamo.");
+    if (["loan_received", "loan_payment"].includes(typeVal) && !fd.get("debtId") && !String(fd.get("newDebtName") || "").trim()) return err("Elige el préstamo o escribe uno nuevo.");
     const srcAcc = data.accounts.find((a) => a.id === accountId);
     const bankInterest = typeVal === "interest" && isBankInterestAccount(srcAcc);
     let interestGrossCents, interestTaxCents, interestTaxBps;
@@ -5031,6 +5134,7 @@ function openMovementForm(preset = {}) {
         interestGrossCents, interestTaxCents, interestTaxBps,
         categoryId: fd.get("categoryId") ? Number(fd.get("categoryId")) : null,
         debtId: fd.get("debtId") ? Number(fd.get("debtId")) : (p.debtId ?? null),
+        newDebtName: String(fd.get("newDebtName") || "").trim(),
         goalId: p.goalId ?? null,
         concept: (String(fd.get("concept") || "").trim() ||
           (p.id ? "" : p.concept || (typeVal === "reversal" ? "Reverso" : ""))).slice(0, 160),
@@ -5040,7 +5144,7 @@ function openMovementForm(preset = {}) {
     } catch (ex) {
       return err(ex.message);
     }
-    try { localStorage.removeItem("pocima-borrador-movimiento"); } catch { /* nada */ }
+    try { localStorage.removeItem(draftKey); } catch { /* nada */ }
     sheetHtml = "";
     announceChange({ count: 1, unit: "movimiento", undo: true, doneKey: p.id ? "movimiento-actualizado" : "movimiento-registrado", done: (c) => c === 1 ? (p.id ? "1 movimiento actualizado." : "1 movimiento registrado.") : `${c} movimientos ${p.id ? "actualizados" : "registrados"}.` });
     render();
@@ -5062,6 +5166,10 @@ function openAccountForm(account) {
         ${field("Moneda", `<select class="input" name="currency" aria-label="Moneda">
           <option value="DOP" ${a?.currency !== "USD" ? "selected" : ""}>RD$ pesos</option>
           <option value="USD" ${a?.currency === "USD" ? "selected" : ""}>US$ dólares</option></select>`)}
+      </div>
+      <div id="acc-blocked-wrap" class="${kind === "blocked" ? "" : "hidden"}">
+        ${field("Se libera el (opcional)", `<input class="input" type="date" name="blockedUntilDate" aria-label="Fecha de liberación opcional" value="${esc(a?.blockedUntilDate ?? "")}">`)}
+        <p class="tiny dim">Déjalo vacío si no sabes cuándo. No cuenta como líquido.</p>
       </div>
       <div class="cols2">
         <div id="acc-balance-wrap" class="${kind === "credit" ? "hidden" : ""}">
@@ -5169,7 +5277,7 @@ function openAccountForm(account) {
     try {
       saveAccount({
         id: a?.id, name: String(fd.get("name")).trim(), bank: String(fd.get("bank") || "").trim(),
-        kind: k, currency: fd.get("currency"),
+        kind: k, currency: fd.get("currency"), blockedUntilDate: k === "blocked" ? String(fd.get("blockedUntilDate") || "") : "",
         openingCents: k === "credit" ? (a?.openingCents ?? toCents(fd.get("grossDebt"))) : toCents(fd.get("opening")),
         currentBalanceCents: k !== "credit" && a ? toCents(fd.get("opening")) : undefined,
         unitsMicro: k === "investment" ? Math.round((parseFloat(fd.get("units")) || 0) * 1e6) : (a?.unitsMicro ?? 0),
@@ -5441,7 +5549,7 @@ function openGoalForm(goal) {
       ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la meta" maxlength="60" placeholder="Ej. Viaje" value="${esc(g?.name ?? "")}">`)}
       <div class="cols2">
         ${field("Meta total", `<input class="input" name="target" aria-label="Meta total" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.targetCents) : ""}">`)}
-        ${field("Ya acumulado", `<input class="input" name="current" aria-label="Ya acumulado" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.currentComputedCents) : ""}">`)}
+        ${field("Ya acumulado antes de aportes en la app", `<input class="input" name="current" aria-label="Ya acumulado" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.currentCents) : ""}">`)}
       </div>
       ${field("Aporte mensual", `<input class="input" name="monthly" aria-label="Aporte mensual" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.monthlyCents) : ""}">`)}
       ${field("Cuenta vinculada", `<select class="input" name="accountId" aria-label="Cuenta vinculada">
@@ -5630,6 +5738,7 @@ function renderHechizo(view = null) {
             <label class="amount-wrap"><span class="tiny dim">Monto</span>
             <input class="amount" data-hz="amount" data-i="${i}" aria-label="Monto del movimiento" inputmode="decimal" placeholder="0.00" value="${r.amountCents ? toInput(r.amountCents) : ""}"></label>
           </div>
+          ${!r.categoryId ? `<span class="small" style="display:block;color:#991b1b;margin-top:.35rem"><b>Sin categoría:</b> elige una o déjala así a propósito.</span>` : ""}
           ${r.reviewReasons?.length ? `<span class="small" style="display:block;color:#991b1b;margin-top:.35rem"><b>Revisar:</b> ${esc(r.reviewReasons.join(", "))}</span>
           <label class="check" style="margin-top:.35rem"><input type="checkbox" data-hz="reviewed" data-i="${i}" ${r.reviewed ? "checked" : ""} aria-label="Confirmo que revisé esta fila"><span>Confirmo que lo revisé</span></label>` : ""}
           <div class="grid2">
@@ -5638,7 +5747,7 @@ function renderHechizo(view = null) {
               ${Object.entries(TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${r.type === k ? "selected" : ""}>${v}</option>`).join("")}</select>
             <select class="input" data-hz="categoryId" data-i="${i}" aria-label="Categoría del movimiento">
               <option value="">Sin categoría</option>
-              ${data.categories.filter((c) => ["income", "interest", "cashback", "loan_received"].includes(r.type) ? c.kind === "income" : ["expense", "fee", "loan_payment", "refund"].includes(r.type) ? c.kind === "expense" : true).map((c) => `<option value="${c.id}" ${String(r.categoryId ?? "") === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>
+              ${data.categories.filter((c) => !categoryKindForType(r.type) || c.kind === categoryKindForType(r.type)).map((c) => `<option value="${c.id}" ${String(r.categoryId ?? "") === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>
             ${r.type === "reversal" ? `<label class="tiny dim">Comisión revertida<input class="input" data-hz="commissionReversed" data-i="${i}" aria-label="Comisión revertida incluida en el monto" inputmode="decimal" placeholder="0.00" value="${r.commissionReversedCents ? moneyValue(r.commissionReversedCents) : ""}"></label>` : ""}
             ${!selectedAccount || r.currency !== selectedAccount.currency ? `<select class="input" data-hz="currency" data-i="${i}" aria-label="Moneda del movimiento">
               <option value="DOP" ${r.currency === "DOP" ? "selected" : ""}>RD$</option>
@@ -5892,7 +6001,7 @@ function bindHechizo() {
       const key = el.dataset.hz;
       if (key === "include") row.include = el.checked;
       else if (key === "reviewed") row.reviewed = el.checked;
-      else if (key === "concept") row.concept = el.value;
+      else if (key === "concept") { row.concept = el.value; row.conceptTouched = true; }
       else if (key === "amount") {
         row.amountCents = toCents(el.value);
         if (row.type === "interest" && row.grossCents != null) {
@@ -5917,8 +6026,8 @@ function bindHechizo() {
       if (["concept", "type"].includes(key) && !row.categoryTouched && row.type !== "reversal") {
         const wanted = suggestCategoryName(row.concept, row.type, row.direction);
         const found = wanted ? visible("categories").find((c) => norm(c.name) === norm(wanted) &&
-          (["income", "interest", "cashback"].includes(row.type) ? c.kind === "income" : c.kind === "expense")) : null;
-        row.categoryId = ["transfer", "card_payment"].includes(row.type) ? null : (found?.id ?? null);
+          (!categoryKindForType(row.type) || c.kind === categoryKindForType(row.type))) : null;
+        row.categoryId = found?.id ?? null;
         row.categoryName = found ? found.name : "";
       }
       if (key === "categoryId") row.categoryTouched = true;
@@ -5930,8 +6039,7 @@ function bindHechizo() {
         row.commissionSource = row.commissionCents > 0 ? "banco" : "";
       }
       const cat = visible("categories").find((c) => c.id === row.categoryId);
-      if (cat && ((["income", "interest", "cashback"].includes(row.type) && cat.kind !== "income") ||
-        (["expense", "fee", "refund"].includes(row.type) && cat.kind !== "expense"))) row.categoryId = null;
+      if (cat && categoryKindForType(row.type) && cat.kind !== categoryKindForType(row.type)) row.categoryId = null;
       if (row.type === "reversal" &&
           ["concept", "amount", "date", "type", "commissionReversed", "linkedMovementId", "currency"].includes(key)) {
         refreshReversalPreviewRow(row, Number(h.accountId) || null);
@@ -6002,25 +6110,31 @@ function bindDynamic(data) {
       const box = $("#backup-pending");
       if (box) {
         box.innerHTML = `<div class="warn-box" style="margin-top:.75rem">
-          <p><b>${esc(f.name)}</b> reemplaza todo lo actual.</p>
-          <div style="display:flex;gap:.5rem;margin-top:.5rem">
-            <button type="button" class="btn-gold" id="backup-confirm">Sí, importar</button>
+          <p><b>${esc(f.name)}</b>: <b>Reemplazar</b> borra lo actual y deja el respaldo. <b>Fusionar</b> añade/actualiza sin borrar lo demás. Podrás deshacer.</p>
+          <div style="display:flex;gap:.5rem;margin-top:.5rem;flex-wrap:wrap">
+            <button type="button" class="btn-gold" id="backup-replace">Reemplazar</button>
+            <button type="button" class="btn-soft" id="backup-merge">Fusionar</button>
             <button type="button" class="btn-soft" id="backup-cancel">Cancelar</button>
           </div></div>`;
         $("#backup-cancel").addEventListener("click", () => { box.innerHTML = ""; });
-        $("#backup-confirm").addEventListener("click", () => {
+        const doImport = (mode) => () => {
           try {
-            const res = importBackupText(text);
+            const res = importBackupText(text, mode);
             announceChange({ count: Math.max(1, queue.length), unit: "cambio", done: `Respaldo importado: ${res.accounts} cuentas, ${res.movements} movimientos.`, doneKey: "respaldo", undo: true });
             tab = "inicio";
           } catch (ex) {
             setNotice(ex.message, "err");
           }
           render();
-        });
+        };
+        $("#backup-replace").addEventListener("click", doImport("replace"));
+        $("#backup-merge").addEventListener("click", doImport("merge"));
       }
     });
   }
+  const monthSelect = $("#month-select"), yearSelect = $("#year-select");
+  const applyMonth = () => { if (monthSelect && yearSelect) { month = `${yearSelect.value}-${String(monthSelect.value).padStart(2,"0")}`; render(); } };
+  monthSelect?.addEventListener("change", applyMonth); yearSelect?.addEventListener("change", applyMonth);
   const libMonth = $("#lib-month");
   if (libMonth) libMonth.addEventListener("change", () => { if (libMonth.value) { month = libMonth.value; render(); } });
   const libQuery = $("#lib-query");
@@ -6048,9 +6162,18 @@ document.addEventListener("click", async (e) => {
         if (btn.dataset.flow) libFilter = { query: "", account: "all", type: `flow-${btn.dataset.flow}` };
         tab = btn.dataset.tab; sheetHtml = ""; render(); break;
       case "month": month = shiftMonth(month, Number(btn.dataset.delta)); render(); break;
+      case "month-today": month = todayDO().slice(0,7); render(); break;
+      case "clear-lib-filter": libFilter = { query: "", type: "all", account: "all" }; render(); break;
+      case "receive-debt": openMovementForm({ type: "loan_received", debtId: Number(btn.dataset.id) }); break;
       case "dismiss-notice": finishNotice(); break;
       case "undo": { const snap = noticeActive?.undoSnapshot || undoSnapshot; finishNotice({ keepUndo: true }); doUndo(snap); break; }
-      case "close-sheet": hechizo = null; closeSheet(); break;
+      case "close-sheet":
+        if (hechizo?.rows?.length && btn.dataset.confirmed !== "1") {
+          btn.dataset.confirmed = "1"; btn.textContent = "¿Descartar? Toca otra vez";
+          setNotice("Propuesta sin guardar: toca × otra vez para descartarla.", "warn");
+          break;
+        }
+        hechizo = null; closeSheet(); break;
       case "install":
         if (deferredInstall) {
           const ev = deferredInstall;
@@ -6090,7 +6213,7 @@ document.addEventListener("click", async (e) => {
         break;
       }
       case "discard-draft":
-        try { localStorage.removeItem("pocima-borrador-movimiento"); } catch { /* nada */ }
+        try { for (const k of Object.keys(localStorage)) if (k.startsWith("pocima-borrador")) localStorage.removeItem(k); } catch { /* nada */ }
         openMovementForm({ type: movementPreset.type || "expense" });
         break;
       case "new-account": openAccountForm(null); break;
@@ -6099,12 +6222,17 @@ document.addEventListener("click", async (e) => {
       case "edit-category": openCategoryForm(data.categories.find((c) => c.id === Number(btn.dataset.id))); break;
       case "new-recurrent": openRecurrentForm(null); break;
       case "edit-recurrent": openRecurrentForm(data.recurrents.find((r) => r.id === Number(btn.dataset.id))); break;
-      case "register-recurrent":
-        registerRecurrent(Number(btn.dataset.id));
+      case "register-recurrent": {
+        const rec = data.recurrents.find((r) => r.id === Number(btn.dataset.id));
+        if (rec && rec.nextDate > data.today && btn.dataset.early !== "1") {
+          btn.dataset.early = "1"; btn.textContent = `¿Registrar antes del ${dateLabel(rec.nextDate)}? Toca otra vez`;
+          break;
+        }
+        registerRecurrent(Number(btn.dataset.id), data.today, { early: btn.dataset.early === "1" });
         announceChange({ count: 1, unit: "movimiento", undo: true, doneKey: "movimiento-registrado",
           done: (c) => c === 1 ? "1 movimiento registrado." : `${c} movimientos registrados.` });
         render();
-        break;
+        break; }
       case "new-debt": openDebtForm(null); break;
       case "edit-debt": openDebtForm(data.debts.find((d) => d.id === Number(btn.dataset.id))); break;
       case "new-goal": openGoalForm(null); break;
@@ -6155,7 +6283,7 @@ document.addEventListener("click", async (e) => {
       }
       case "claim-blank": {
         if (FB.user?.uid) {
-          stashLocal("sin-cuenta");
+          stashLocal(`sin-cuenta:${new Date().toISOString()}`);
           loadStash(FB.user.uid);
           setLocalOwner(FB.user.uid);
           pendingClaimUid = "";
@@ -6242,7 +6370,9 @@ document.addEventListener("click", async (e) => {
         renderHechizo(view);
         break;
       }
-      case "hz-reset": openHechizo(); break;
+      case "hz-reset":
+        if (hechizo?.rows?.length && btn.dataset.confirmed !== "1") { btn.dataset.confirmed = "1"; btn.textContent = "¿Descartar y leer otro?"; break; }
+        openHechizo(); break;
       case "hz-confirm": {
         const p = hechizo.preview;
         snapshotForUndo();
