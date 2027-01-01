@@ -143,6 +143,7 @@ function loadLocal() {
     if (!Array.isArray(queue)) queue = [];
   } catch { queue = []; }
   migrateRefunds();
+  dedupeCategories();
 }
 /* Migra devoluciones/reversos viejos mal clasificados (ej. "Purchase
    Returns" como Pago de tarjeta) a su tipo, sin cambiar monto, fecha ni
@@ -356,12 +357,53 @@ function sortedVisible() {
 function nextId(table) {
   return tables[table].reduce((max, r) => Math.max(max, r.id || 0), 0) + 1;
 }
+/* Categorías duplicadas (plantilla + creadas/importadas/sincronizadas):
+   una sola por nombre+tipo. Fusiona sin perder movimientos ni límite:
+   conserva el mayor límite y remapea movimientos/recurrentes. */
+function dedupeCategories({ enqueueChanges = true } = {}) {
+  const groups = new Map();
+  for (const c of tables.categories.filter((x) => !x._del)) {
+    const alias = norm(c.name).startsWith("cashback") ? "cashback recompensas"
+      : ["comision", "comisiones"].includes(norm(c.name)) ? "comisiones"
+      : ["ocio viajes", "ocio y viajes"].includes(norm(c.name)) ? "ocio viajes" : norm(c.name);
+    const key = `${alias}|${c.kind || ""}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
+  }
+  let merged = 0;
+  for (const list of groups.values()) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => (a.sort ?? 99) - (b.sort ?? 99) || a.id - b.id);
+    const keep = list[0];
+    const bestBudget = Math.max(...list.map((c) => c.budgetCents || 0));
+    if ((keep.budgetCents || 0) !== bestBudget) {
+      keep.budgetCents = bestBudget;
+      if (enqueueChanges) markChanged("categories", keep); else touch(keep);
+    }
+    for (const dup of list.slice(1)) {
+      for (const table of ["movements", "recurrents"]) {
+        for (const row of tables[table]) {
+          if (!row._del && row.categoryId === dup.id) {
+            row.categoryId = keep.id;
+            if (enqueueChanges) markChanged(table, row); else touch(row);
+          }
+        }
+      }
+      dup._del = 1;
+      dup.deletedAt = new Date().toISOString();
+      if (enqueueChanges) markChanged("categories", dup); else touch(dup);
+      merged++;
+    }
+  }
+  if (merged) saveLocal();
+  return merged;
+}
 function snapshotForUndo() {
   undoSnapshot = JSON.stringify(tables);
 }
-function doUndo() {
-  if (!undoSnapshot) return;
-  const snapshot = JSON.parse(undoSnapshot);
+function doUndo(snapshot = undoSnapshot) {
+  if (!snapshot) return;
+  const snapshotData = JSON.parse(snapshot);
   undoSnapshot = null;
   // Deshacer seguro: restaura SOLO los registros que cambiaron, con el
   // mismo id y versión+1 (tombstone limpio), sin duplicar ni resubir todo.
@@ -371,7 +413,7 @@ function doUndo() {
     return JSON.stringify(rest);
   };
   for (const table of TABLES) {
-    const snapById = new Map((snapshot[table] || []).map((r) => [r.id, r]));
+    const snapById = new Map((snapshotData[table] || []).map((r) => [r.id, r]));
     for (const snapRow of snapshot[table] || []) {
       const current = tables[table].find((r) => r.id === snapRow.id);
       if (!current) {
@@ -381,6 +423,7 @@ function doUndo() {
         enqueue(table, restored.id);
       } else if (strip(current) !== strip(snapRow)) {
         const version = Math.max(current._v || 0, snapRow._v || 0) + 1;
+        for (const k of Object.keys(current)) if (!(k in snapRow)) delete current[k];
         Object.assign(current, snapRow, { _v: version, _u: nowMs(),
           deletedAt: snapRow._del ? (snapRow.deletedAt || new Date().toISOString()) : null });
         enqueue(table, current.id);
@@ -406,7 +449,9 @@ function doUndo() {
    escribiendo en un formulario, sin re-renderizar ni tapar controles
    (pointer-events solo en sus botones). */
 const NOTICE_MS = 3000;
+const NOTICE_ACTION_MS = 8000; // Deshacer/Reintentar: tiempo real para tocar
 function renderNotice() {
+  if (typeof document === "undefined" || typeof document.createElement !== "function") return;
   let el = document.querySelector("#pocima-notice");
   if (!noticeActive) { el?.remove(); return; }
   if (!el) {
@@ -429,7 +474,7 @@ function pumpNotices() {
   noticeKind = noticeActive.kind;
   renderNotice();
   if (noticeTimer) clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => finishNotice(), NOTICE_MS);
+  noticeTimer = setTimeout(() => finishNotice(), noticeActive.duration || NOTICE_MS);
 }
 function finishNotice({ keepUndo = false } = {}) {
   if (!noticeActive) return;
@@ -453,12 +498,18 @@ function setNotice(msg, kind = "ok", opts = {}) {
     const queued = noticeQueue.find((n) => n.key === opts.key);
     if (queued) { queued.msg = msg; queued.kind = kind; return queued; }
     if (noticeActive?.key === opts.key) {
-      noticeActive.msg = msg; noticeActive.kind = kind; notice = msg; noticeKind = kind; renderNotice();
+      noticeActive.msg = msg; noticeActive.kind = kind; notice = msg; noticeKind = kind;
+      if (opts.undo || opts.undoSnapshot) noticeActive.undoSnapshot = opts.undoSnapshot ?? undoSnapshot;
+      if (opts.retry) noticeActive.retry = true;
+      if (noticeActive.undoSnapshot || noticeActive.retry) noticeActive.duration = NOTICE_ACTION_MS;
+      renderNotice();
       return noticeActive;
     }
   }
   const item = { id: ++noticeSeq, msg, kind, key: opts.key || "",
-    undoSnapshot: opts.undo ? undoSnapshot : null, retry: Boolean(opts.retry) };
+    undoSnapshot: opts.undoSnapshot ?? (opts.undo ? undoSnapshot : null),
+    retry: Boolean(opts.retry),
+    duration: opts.duration || (opts.undo || opts.undoSnapshot || opts.retry ? NOTICE_ACTION_MS : NOTICE_MS) };
   noticeQueue.push(item);
   pumpNotices();
   return item;
@@ -483,35 +534,43 @@ function announceChange({ count = 1, unit = "cambio", done, doneKey = "", kind =
   }
   if (!FB.adapter) {
     syncNoticeWaiters = syncNoticeWaiters.filter((w) => w !== waiter);
-    setNotice(doneMsg(waiter.count), kind, { undo: Boolean(waiter.undoSnapshot) });
+    setNotice(doneMsg(waiter.count), kind, { undoSnapshot: waiter.undoSnapshot });
     return waiter;
   }
   if (!navigator.onLine && !FB.adapter.allowOfflineTest) {
     if (!waiter.pendingShown) {
       waiter.pendingShown = true;
       setNotice(`${pluralUnit(waiter.count, unit)} guardado${waiter.count === 1 ? "" : "s"} · pendiente de sincronizar.`, "warn",
-        { key: `pending:${waiter.id}` });
+        { key: `pending:${waiter.id}`, undoSnapshot: waiter.undoSnapshot });
     } else {
       setNotice(`${pluralUnit(waiter.count, unit)} guardado${waiter.count === 1 ? "" : "s"} · pendiente de sincronizar.`, "warn",
-        { key: `pending:${waiter.id}` });
+        { key: `pending:${waiter.id}`, undoSnapshot: waiter.undoSnapshot });
     }
     return waiter;
   }
   waiter.syncNoticeShown = true;
-  setNotice(`Sincronizando ${pluralUnit(waiter.count, unit)}…`, "warn", { key: `sync:${waiter.id}` });
+  setNotice(`Sincronizando ${pluralUnit(waiter.count, unit)}…`, "warn", { key: `sync:${waiter.id}`, undoSnapshot: waiter.undoSnapshot });
   scheduleSync();
   return waiter;
+}
+function clearWaiterNotices(waiters) {
+  const keys = new Set(waiters.flatMap((w) => [`sync:${w.id}`, `pending:${w.id}`]));
+  noticeQueue = noticeQueue.filter((n) => !keys.has(n.key));
+  if (noticeActive && keys.has(noticeActive.key)) finishNotice({ keepUndo: true });
 }
 function settleSyncWaiters(status) {
   if (!syncNoticeWaiters.length) return;
   if (status === "error") {
     const waiters = syncNoticeWaiters;
     syncNoticeWaiters = [];
+    clearWaiterNotices(waiters);
     const byUnit = new Map();
     for (const w of waiters) byUnit.set(w.unit, (byUnit.get(w.unit) || 0) + w.count);
     const detail = [...byUnit].map(([unit, count]) => pluralUnit(count, unit)).join(", ");
     const total = waiters.reduce((sum, w) => sum + w.count, 0);
-    setNotice(`Error de sincronización · ${detail} guardado${total === 1 ? "" : "s"} en el teléfono.`, "err", { retry: true });
+    const undoSnap = [...waiters].reverse().find((w) => w.undoSnapshot)?.undoSnapshot || null;
+    if (undoSnap) undoSnapshot = undoSnap;
+    setNotice(`No se pudo sincronizar · ${detail} guardado${total === 1 ? "" : "s"} en el teléfono.`, "err", { retry: true, undoSnapshot: undoSnap });
     return;
   }
   if (status === "offline") {
@@ -519,7 +578,7 @@ function settleSyncWaiters(status) {
       if (!w.pendingShown) {
         w.pendingShown = true;
         setNotice(`${pluralUnit(w.count, w.unit)} guardado${w.count === 1 ? "" : "s"} · pendiente de sincronizar.`, "warn",
-          { key: `pending:${w.id}` });
+          { key: `pending:${w.id}`, undoSnapshot: w.undoSnapshot });
       }
     }
     return;
@@ -527,9 +586,10 @@ function settleSyncWaiters(status) {
   const queuedIds = new Set(queue.map((q) => q.opId));
   const ready = syncNoticeWaiters.filter((w) => !w.opIds.size || [...w.opIds].every((id) => !queuedIds.has(id)));
   syncNoticeWaiters = syncNoticeWaiters.filter((w) => !ready.includes(w));
+  clearWaiterNotices(ready);
   for (const w of ready) {
     if (w.undoSnapshot) undoSnapshot = w.undoSnapshot;
-    setNotice(w.doneMsg(w.count), w.kind, { undo: Boolean(w.undoSnapshot) });
+    setNotice(w.doneMsg(w.count), w.kind, { undoSnapshot: w.undoSnapshot });
   }
 }
 
@@ -732,6 +792,26 @@ function recurrentOccurrenceInMonth(r, monthStr) {
   }
   return null;
 }
+function recurrentOccurrencesUntil(r, endDate) {
+  if (!r.active || r.nextDate > endDate) return [];
+  const monthsStep = r.everyDays >= 28 && r.everyDays <= 31 ? 1
+    : r.everyDays >= 59 && r.everyDays <= 62 ? 2
+    : r.everyDays >= 360 && r.everyDays <= 366 ? 12 : 0;
+  const [ny = 2026, nm = 1, nd = 1] = r.nextDate.split("-").map(Number);
+  const out = [];
+  for (let k = 0; k < 600; k++) {
+    let date;
+    if (monthsStep) {
+      const total = ny * 12 + (nm - 1) + k * monthsStep;
+      const yy = Math.floor(total / 12), mm = (total % 12) + 1;
+      const last = new Date(Date.UTC(yy, mm, 0)).getUTCDate();
+      date = `${yy}-${String(mm).padStart(2, "0")}-${String(Math.min(nd, last)).padStart(2, "0")}`;
+    } else date = addDays(r.nextDate, k * Math.max(1, r.everyDays));
+    if (date > endDate) break;
+    out.push({ date, amountCents: r.amountCents + r.stepCents * k });
+  }
+  return out;
+}
 function recurrentKind(r, data) {
   if (r.type === "income") return "entra";
   if (r.type === "transfer") {
@@ -800,26 +880,44 @@ function deriveState(monthStr) {
   // (ej. gasto de otro mes o histórico y devolución no histórica).
   incomeCents = Math.max(0, incomeCents);
   expenseCents = Math.max(0, expenseCents);
+  let historyIncomeCents = 0, historyExpenseCents = 0;
+  for (const m of data.movements) {
+    if (!m.date.startsWith(monthStr) || m.affectsBalance || m.currency !== "DOP") continue;
+    if (m.type === "income" || m.type === "interest") historyIncomeCents += m.amountCents;
+    if (m.type === "expense" || m.type === "fee" || isThirdPartyTransfer(m)) historyExpenseCents += m.amountCents;
+    if (m.type === "refund") historyExpenseCents -= m.amountCents;
+    if (m.type === "reversal") {
+      historyIncomeCents -= reversalIncomeCompensationCents(m);
+      historyExpenseCents -= reversalExpenseCompensationCents(m);
+    }
+    historyExpenseCents += commissionApplies(m.type) ? m.commissionCents : 0;
+  }
+  historyIncomeCents = Math.max(0, historyIncomeCents);
+  historyExpenseCents = Math.max(0, historyExpenseCents);
   const currentMonth = today.slice(0, 7);
   const accountsById = new Map(data.accounts.map((a) => [a.id, a]));
-  const pending = data.recurrents.filter((r) =>
-    r.active && r.type !== "income" && r.nextDate <= `${currentMonth}-31` &&
-    recurrentLiquidImpactCents(r, accountsById) > 0);
-  const pendingCents = pending.reduce((s, r) => s + recurrentLiquidImpactCents(r, accountsById), 0);
-  const projected = monthStr > currentMonth
-    ? data.recurrents.flatMap((r) => {
-        if (r.type === "income") return [];
-        const occ = recurrentOccurrenceInMonth(r, monthStr);
-        if (!occ) return [];
-        const impact = recurrentLiquidImpactCents(r, accountsById, occ.amountCents);
-        return impact > 0 ? [{ r, impact }] : [];
-      }) : [];
-  const projectedIncome = monthStr > currentMonth
-    ? data.recurrents.flatMap((r) => {
-        if (r.type !== "income") return [];
-        const occ = recurrentOccurrenceInMonth(r, monthStr);
-        return occ ? [{ r, amountCents: occ.amountCents }] : [];
-      }) : [];
+  const pending = data.recurrents.flatMap((r) => r.type === "income" ? [] :
+    recurrentOccurrencesUntil(r, `${currentMonth}-31`)
+      .map((occ) => ({ r, occ, impact: recurrentLiquidImpactCents(r, accountsById, occ.amountCents) }))
+      .filter((x) => x.impact > 0));
+  const pendingCents = pending.reduce((s, x) => s + x.impact, 0);
+  const expectedIncomeCurrent = data.recurrents.flatMap((r) => r.type !== "income" ? [] :
+    recurrentOccurrencesUntil(r, `${currentMonth}-31`).filter((o) => o.date >= today));
+  const expectedIncomeCurrentCents = expectedIncomeCurrent.reduce((s, o) => s + o.amountCents, 0);
+  const futureMonths = [];
+  if (monthStr > currentMonth) {
+    for (let m = shiftMonth(currentMonth, 1); m <= monthStr; m = shiftMonth(m, 1)) futureMonths.push(m);
+  }
+  const projected = futureMonths.flatMap((fm) => data.recurrents.flatMap((r) => {
+    if (r.type === "income") return [];
+    return recurrentOccurrencesUntil(r, `${fm}-31`).filter((o) => o.date.startsWith(fm))
+      .map((occ) => ({ r, impact: recurrentLiquidImpactCents(r, accountsById, occ.amountCents) }))
+      .filter((x) => x.impact > 0);
+  }));
+  const projectedIncome = futureMonths.flatMap((fm) => data.recurrents.flatMap((r) => {
+    if (r.type !== "income") return [];
+    return recurrentOccurrencesUntil(r, `${fm}-31`).filter((o) => o.date.startsWith(fm));
+  }));
   const debts = data.debts.map((d) => {
     let bal = d.openingCents || 0;
     let receivedCents = 0;
@@ -892,13 +990,20 @@ function deriveState(monthStr) {
     today, month: monthStr, accounts, closingAccounts, categories: data.categories, movements: data.movements,
     recurrents: data.recurrents, debts, goals,
     summary: {
-      incomeCents, expenseCents, pendingCents, pendingCount: pending.length,
+      incomeCents, expenseCents, historyIncomeCents, historyExpenseCents,
+      pendingCents, pendingCount: pending.length,
+      expectedIncomeCurrentCents, expectedIncomeCurrentCount: expectedIncomeCurrent.length,
       projectedPendingCents: projected.reduce((s, p) => s + p.impact, 0),
       projectedPendingCount: projected.length,
       projectedIncomeCents: projectedIncome.reduce((s, p) => s + p.amountCents, 0),
       projectedIncomeCount: projectedIncome.length,
       activeDebtCents: debts.filter((d) => d.status !== "settled").reduce((s, d) => s + Math.max(0, d.balanceCents), 0),
-      leftCents: (isPastMonth ? closingLiquidDopCents : liquidDopCents) - pendingCents,
+      leftCents: isPastMonth ? closingLiquidDopCents
+        : monthStr > currentMonth
+          ? liquidDopCents - pendingCents +
+            projectedIncome.reduce((s, p) => s + p.amountCents, 0) -
+            projected.reduce((s, p) => s + p.impact, 0)
+          : liquidDopCents - pendingCents,
       liquidDopCents: isPastMonth ? closingLiquidDopCents : liquidDopCents,
       investedDopCents: isPastMonth ? closingInvestedDopCents : investedDopCents,
       creditDebtDopCents: isPastMonth ? closingCreditDebtDopCents : creditDebtDopCents,
@@ -1098,6 +1203,7 @@ function saveMovement(args) {
   if (values.id && !existing) throw new Error("Ese movimiento ya no existe.");
   if (!historicalLoan) assertOriginCovers(values.type, values.amountCents, values.commissionCents, srcAcc, existing || undefined);
   const { id, clientRef, historical: _historical, ...rest } = values;
+  snapshotForUndo();
   if (existing) {
     const affects = historicalLoan || values.type === "cashback_pending" || values.historical ? 0
       : existing.type === "cashback_pending" && values.type === "cashback" ? 1
@@ -1194,6 +1300,7 @@ function deleteRow(table, id) {
 function applyCashback(ids) {
   const targets = ids.map((id) => tables.movements.find((m) => m.id === id && !m._del && m.type === "cashback_pending")).filter(Boolean);
   if (!targets.length) throw new Error("Ese cashback pendiente ya no existe o ya fue acreditado.");
+  snapshotForUndo();
   for (const m of targets) {
     m.type = "cashback";
     m.affectsBalance = 1;
@@ -1206,6 +1313,7 @@ function applyCashback(ids) {
 }
 
 function saveAccount(args) {
+  snapshotForUndo();
   const { id, debtCents, cashbackCents, availableCents, currentBalanceCents, ...values } = args;
   const existing = id ? tables.accounts.find((a) => a.id === id && !a._del) : null;
   if (id && !existing) throw new Error("Esa cuenta ya no existe.");
@@ -1279,6 +1387,7 @@ function saveAccount(args) {
 }
 
 function saveCategory(args) {
+  snapshotForUndo();
   const { id, ...rest } = args;
   const values = { ...rest, budgetCents: rest.kind === "income" ? 0 : rest.budgetCents };
   if (id) {
@@ -1286,15 +1395,24 @@ function saveCategory(args) {
     if (!row) throw new Error("Esa categoría ya no existe.");
     Object.assign(row, values);
     markChanged("categories", row);
+    dedupeCategories();
     return id;
+  }
+  const same = visible("categories").find((c) => norm(c.name) === norm(values.name) && c.kind === values.kind);
+  if (same) {
+    same.budgetCents = Math.max(same.budgetCents || 0, values.budgetCents || 0);
+    if (values.color) same.color = values.color;
+    markChanged("categories", same);
+    dedupeCategories(); return same.id;
   }
   const row = { id: nextId("categories"), ...values, sort: 99, _del: 0 };
   tables.categories.push(row);
   markChanged("categories", row);
-  return row.id;
+  dedupeCategories(); return row.id;
 }
 
 function saveRecurrent(args) {
+  snapshotForUndo();
   const { id, ...rest } = args;
   const values = { ...rest };
   if (values.accountId && values.accountId === values.toAccountId) throw new Error("Origen y destino son la misma cuenta.");
@@ -1319,7 +1437,7 @@ function saveRecurrent(args) {
   const row = { id: nextId("recurrents"), ...values, sort: 99, _del: 0 };
   tables.recurrents.push(row);
   markChanged("recurrents", row);
-  return row.id;
+  dedupeCategories(); return row.id;
 }
 
 function registerRecurrent(id, date = todayDO()) {
@@ -1327,6 +1445,7 @@ function registerRecurrent(id, date = todayDO()) {
   if (!r) throw new Error("Ese recurrente ya no existe.");
   if (!r.active) throw new Error("Ese recurrente está pausado. Actívalo en el Mapa para registrarlo.");
   if (r.amountCents <= 0) throw new Error("Ese recurrente está en RD$0.00. Ponle un monto antes de registrarlo.");
+  snapshotForUndo();
   const ref = `rec:${r.id}:${r.nextDate}`;
   const dup = visible("movements").find((m) => m.bankRef === ref);
   if (dup) return dup.id;
@@ -1377,6 +1496,7 @@ function registerRecurrent(id, date = todayDO()) {
 }
 
 function saveDebt(args) {
+  snapshotForUndo();
   const { id, ...values } = args;
   if (id) {
     const row = tables.debts.find((d) => d.id === id && !d._del);
@@ -1401,6 +1521,7 @@ function saveDebt(args) {
 }
 
 function saveGoal(args) {
+  snapshotForUndo();
   const { id, ...values } = args;
   if (values.accountId != null) {
     const acc = visible("accounts").find((a) => a.id === values.accountId);
@@ -1483,6 +1604,7 @@ function importBackupText(text) {
       meta: { app: "pocima", version: 1, lastImportAt: new Date().toISOString(), importId: `import-${stamp}` },
     });
   }
+  dedupeCategories();
   saveLocal();
   scheduleSync();
   migrateRefunds();
@@ -1603,6 +1725,7 @@ function loadStash(key) {
     if (Array.isArray(q)) queue = q;
   } catch { /* en blanco */ }
   migrateRefunds();
+  dedupeCategories();
 }
 function activateUser(user) {
   if (!user?.uid) return;
@@ -1658,10 +1781,12 @@ function firebaseConfigured() {
   return Boolean(c.apiKey && c.projectId && !String(c.apiKey).startsWith("PEGAR") && !String(c.projectId).startsWith("PEGAR"));
 }
 let syncTimer = null;
-function scheduleSync() {
+let syncAgain = false;
+let syncRetryDelay = 0;
+function scheduleSync(delay = 600) {
   if (!FB.adapter) return;
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => { void syncNow(); }, 600);
+  syncTimer = setTimeout(() => { void syncNow(); }, delay);
 }
 async function loadFirebase() {
   if (FB.mods) return FB.mods;
@@ -1764,20 +1889,26 @@ const sameRecordContent = (a, b) => {
 /* Sube SOLO la cola (documentos cambiados) y baja SOLO lo cambiado desde
    el cursor. Reintentar la misma operación no duplica: el documento es
    el mismo id+versión y si el servidor ya lo tiene, no se reescribe. */
-const SYNC_TIMEOUT_MS = 20000;
+const SYNC_TIMEOUT_MS = 12000;
+const SYNC_DEADLINE_MS = 30000;
+let syncDeadlineAt = 0;
 function syncCall(promise) {
   // Firestore puede dejar una promesa esperando red/servidor sin resolver:
   // sin límite, el aviso quedaba en Sincronizando para siempre. Al vencer,
   // se muestra Error/Pendiente y la cola se conserva para reintentar
   // (mismo id de documento: reintentar no duplica).
   let timer;
+  const remaining = syncDeadlineAt ? Math.max(1000, syncDeadlineAt - Date.now()) : SYNC_TIMEOUT_MS;
   return Promise.race([
     Promise.resolve(promise),
-    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("sync-timeout")), SYNC_TIMEOUT_MS); }),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("sync-timeout")), Math.min(SYNC_TIMEOUT_MS, remaining)); }),
   ]).finally(() => clearTimeout(timer));
 }
 async function syncNow() {
-  if (!FB.adapter || FB.syncing) return { writes: 0 };
+  if (!FB.adapter) return { writes: 0 };
+  if (pendingClaimUid) return { writes: 0, pendingClaim: true };
+  if (FB.user?.uid && localOwner() && localOwner() !== FB.user.uid) return { writes: 0, wrongOwner: true };
+  if (FB.syncing) { syncAgain = true; return { writes: 0, queued: true }; }
   if (!navigator.onLine && !FB.adapter.allowOfflineTest) {
     FB.error = "";
     settleSyncWaiters("offline");
@@ -1788,10 +1919,11 @@ async function syncNow() {
   for (const w of syncNoticeWaiters) {
     if (!w.syncNoticeShown) {
       w.syncNoticeShown = true;
-      setNotice(`Sincronizando ${pluralUnit(w.count, w.unit)}…`, "warn", { key: `sync:${w.id}` });
+      setNotice(`Sincronizando ${pluralUnit(w.count, w.unit)}…`, "warn", { key: `sync:${w.id}`, undoSnapshot: w.undoSnapshot });
     }
   }
   FB.syncing = true;
+  syncDeadlineAt = Date.now() + SYNC_DEADLINE_MS;
   FB.error = "";
   renderSyncStatus();
   let writes = 0;
@@ -1823,6 +1955,7 @@ async function syncNow() {
       syncCursorMs = maxServerMs;
       saveSyncCursor();
     }
+    dedupeCategories();
     // Meta una sola vez por sesión si no existe (no en cada sincronización).
     // Si la cola ya trae meta (importación), esa escritura es la de meta.
     if (queue.some((q) => q.table === "meta")) FB.metaKnown = true;
@@ -1866,6 +1999,7 @@ async function syncNow() {
     }
     FB.lastSync = new Date().toLocaleTimeString("es-DO", { hour: "numeric", minute: "2-digit" });
     FB.error = "";
+    syncRetryDelay = 0;
     if (FB.pendingMergeUid) {
       const uids = mergedUids();
       if (!uids.includes(FB.pendingMergeUid)) {
@@ -1888,10 +2022,17 @@ async function syncNow() {
     return { writes, error: e };
   } finally {
     FB.syncing = false;
+    syncDeadlineAt = 0;
     // Siempre refrescar al terminar: Sincronizado solo si cola vacía y
     // sin error; si no, Pendiente/Error. Nunca quedarse en Sincronizando.
     renderSyncStatus();
-    if (queue.length && navigator.onLine && !FB.error) scheduleSync();
+    if (syncAgain) { syncAgain = false; scheduleSync(100); }
+    else if (queue.length && navigator.onLine) {
+      // Error accionable y reintento automático con espera creciente:
+      // nunca queda colgado en Sincronizando ni pierde la cola.
+      syncRetryDelay = FB.error ? Math.min(30000, syncRetryDelay ? syncRetryDelay * 2 : 5000) : 600;
+      scheduleSync(syncRetryDelay);
+    }
   }
 }
 function syncStateLabel() {
@@ -1952,12 +2093,48 @@ window.PocimaSync = {
    El PDF o la imagen se leen en el teléfono y NO se guardan. La vista
    previa es editable y nada se guarda hasta confirmar. Si la lectura
    necesita red la primera vez (librerías CDN), luego quedan en caché. */
+/* Limpia ruido del lector sin perder la referencia: fecha/moneda fuera,
+   referencia larga a nota, OCR común corregido. */
+function cleanImportConcept(rawConcept) {
+  let concept = String(rawConcept || "").replace(/\s+/g, " ").trim();
+  const refs = [];
+  concept = concept
+    .replace(/^\d{4}[\/-]\d{1,2}[\/-]\d{1,2}\s+/, "")
+    .replace(/^\d{1,2}[\/-]\d{1,2}(?:[\/-]\d{2,4})?\s+/, "")
+    .replace(/^\d{1,2}\s+(?:ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\.?(?:\s+\d{4})?\s+/i, "")
+    .replace(/^\d{1,2}(?:ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)\s+/i, "")
+    .replace(/^(?:RD\$|US\$|DOP|USD|\$)\s*/i, "")
+    .replace(/\s+(?:RD\$|US\$|DOP|USD|\$)\s*$/i, "")
+    .replace(/\s+(?:RD\$|US\$)\s*-?[\d.,]+\s*$/i, "");
+  concept = concept.replace(/\b(?:ref(?:erencia)?\.?|aut(?:orizacion)?\.?|confirmacion)\s*:?\s*#?\s*([A-Za-z0-9-]{4,40})\b/gi,
+    (_, ref) => { refs.push(ref); return " "; });
+  concept = concept.replace(/\b(\d{7,})\b/g, (_, ref) => { refs.push(ref); return " "; });
+  concept = concept.replace(/\s*\bwww\.[^\s]+.*$/i, "")
+    .replace(/\s+\b(?:santo domingododom|mountain viewcausa|causa|santo domingo|dominican republic|republica dominicana)\s*$/i, "")
+    .replace(/\b([A-Za-z]{2,})0([A-Za-z]{2,})\b/g, "$1o$2")
+    .replace(/\b0([A-Za-z]{3,})\b/g, "O$1")
+    .replace(/\b(supermercad0|colmado|farmaci a)\b/gi, (m) => m.replace(/0/g, "o").replace(/\s/g, ""))
+    .replace(/[|•_]+/g, " ")
+    .replace(/\s*[-–—:]\s*$/, "")
+    .replace(/\s+/g, " ").trim();
+  // Palabra repetida por solape OCR.
+  concept = concept.replace(/\b(\w{3,})\s+\1\b/gi, "$1");
+  return { concept: concept.slice(0, 160), reference: refs[0] || "",
+    note: refs.length ? `Ref. ${[...new Set(refs)].join(", ")}` : "" };
+}
+function isReturnedPaymentConcept(concept) {
+  const c = norm(concept);
+  return /(payment return|devolucion de pago|pago devuelto|returned payment|payment returned)/.test(c) &&
+    !/(prepaid|recompensa|cashback)/.test(c);
+}
 function classifyRow(concept, direction, statementKind, modelType) {
   const c = norm(concept);
-  if (isReversalConcept(concept)) return "reversal";
-  if (isRefundConcept(concept)) return "refund";
-  if (/(payment return|recompensas? qik|cashback|cash back)/.test(c)) return "cashback";
   if (/(cargo mensual|uso de td|manejo de cuenta|comision|cargo por|mantenimiento|anualidad|impuesto|itbis|dgii|interes.*financiamiento|mora)/.test(c) && direction === "debit") return "fee";
+  // Pago devuelto que sale/sube deuda: reverso del pago, nunca gasto.
+  if (isReturnedPaymentConcept(concept) && direction === "debit") return "reversal";
+  if (isReversalConcept(concept)) return "reversal";
+  if (isRefundConcept(concept) && !isReturnedPaymentConcept(concept)) return "refund";
+  if (/(payment return|recompensas? qik|cashback|cash back)/.test(c)) return "cashback";
   if (/(pago intereses|intereses cta|interes acreditado|interes pagado|capitalizacion de intereses|credito a cuenta)/.test(c) && direction === "credit") return "interest";
   if (/(capitalizacion de intereses|impuestos? \(10%\)|impuesto sobre intereses)/.test(c) && direction === "debit") return "fee";
   if (statementKind === "credit_card") {
@@ -1987,18 +2164,26 @@ function suggestCategoryName(concept, type, direction) {
   if (type === "interest") return "Intereses";
   if (type === "cashback" || type === "cashback_pending") return "Cashback/recompensas";
   if (type === "reversal") return ""; // categoría del original o Sin categoría
-  if (["transfer", "card_payment", "loan_received", "loan_payment"].includes(type)) return "";
+  if (/(cargo mensual|uso de td|manejo de cuenta|anualidad)/.test(c)) return "Cargos extras";
+  if (["loan_received", "loan_payment"].includes(type)) return "";
+  if (["transfer", "card_payment"].includes(type)) {
+    if (/(internet|claro|altice|edesur|edenorte|edeeste|electricidad|agua|telefono|celular)/.test(c)) return "Internet y cel";
+    if (/(colegio|escuela|matricula)/.test(c)) return "Colegio";
+    if (/(farmacia|clinica|hospital|salud)/.test(c)) return "Salud";
+    if (/(supermercado|colmado|comida|mercado)/.test(c)) return "Comida";
+    return "";
+  }
   const rules = [
     ["Salario", /(salario|sueldo|nomina|pago de nomina|empleador)/],
     ["Regalos", /(regalo|gift|bono|bonificacion)/],
-    ["Internet y cel", /(claro|altice|internet|telefono|celular|recarga|viva|wind|telecable|fibra)/],
-    ["Salud", /(farmacia|medico|clinica|hospital|laboratorio|salud|dental|odontolog|optica|seguro medico)/],
-    ["Colegio", /\b(colegio|escuela|matricula|uniforme|libro escolar|utiles)\b/],
-    ["Comida", /(supermarket|supermercado|minimarket|colmado|mercado|comida|restaurante|pizzeria|burger|pollo|carne|panaderia|cafeteria|delivery|pedidosya|uber eats|bravo|jumbo|sirena|ole|plaza lama|pricesmart)/],
-    ["Chucherías", /(chucheria|dulce|helado|snack|galleta|chocolate|refresco)/],
-    ["Temu/compras personales", /(temu|shein|amazon|ebay|aliexpress|compra personal|tienda|mall|ropa|zapato|bolso)/],
-    ["Ocio/viajes", /(roblox|paypal|garena|minecraft|patreon|google \*|netflix|spotify|youtube|disney|hbo|cine|juego|viaje|hotel|vuelo|airbnb|ocio)/],
-    ["Transporte", /(uber|didi|taxi|gasolina|combustible|peaje|transporte|bus|metro|parqueo)/],
+    ["Internet y cel", /(claro|altice|internet|telefono|celular|recarga|viva|wind|telecable|fibra|edesur|edenorte|edeeste|electricidad|caasd|inapa|telecom)/],
+    ["Salud", /(farmacia|medico|clinica|hospital|laboratorio|salud|dental|odontolog|optica|seguro medico|gmp|carol|los hidalgos|homs|cedimat)/],
+    ["Colegio", /\b(colegio|escuela|matricula|uniforme|libro escolar|utiles|universidad|uapa|intec|pucmm|uasd)\b/],
+    ["Comida", /(supermarket|supermercado|minimarket|colmado|mercado|comida|restaurante|pizzeria|burger|pollo|carne|panaderia|cafeteria|delivery|pedidosya|uber eats|bravo|jumbo|sirena|ole|plaza lama|pricesmart|nacional|pola|zaglul|iberia|carrefour|mcdonald|kfc|wendy|domino|pizza hut|starbucks)/],
+    ["Chucherías", /(chucheria|dulce|helado|snack|galleta|chocolate|refresco|bon|helados)/],
+    ["Temu/compras personales", /(temu|shein|amazon|ebay|aliexpress|compra personal|tienda|mall|ropa|zapato|bolso|ikea|corripio|la sirena|multicentro|cuesta|jumbo hogar)/],
+    ["Ocio/viajes", /(roblox|garena|minecraft|patreon|netflix|spotify|youtube|disney|hbo|max|cine|juego|viaje|hotel|vuelo|airbnb|ocio|steam|playstation|xbox|nintendo|apple|google|paypal)/],
+    ["Transporte", /(uber|didi|taxi|gasolina|combustible|peaje|transporte|bus|metro|parqueo|shell|texaco|total energies|sunix|next|esso|isla)/],
     ["Familia", /\b(familia|mama|papa|abuela|tio|tia|hermano|hermana)\b/],
     ["Cargos extras", /(cargo extra|mora|penalidad|multa|recargo)/],
   ];
@@ -2559,7 +2744,18 @@ function parseAfiStatement(text) {
   };
 }
 function coherentRow(row) {
-  if (isRefundConcept(row.concept)) row.type = "refund";
+  const cleaned = cleanImportConcept(row.concept);
+  if (cleaned.concept) row.concept = cleaned.concept;
+  if (!row.reference && cleaned.reference) row.reference = cleaned.reference;
+  if (cleaned.note && !(row.note || "").includes(cleaned.note)) {
+    row.note = [row.note, cleaned.note].filter(Boolean).join(" · ").slice(0, 300);
+  }
+  if (/(cargo mensual|uso de td|manejo de cuenta|anualidad)/.test(norm(row.concept)) && row.direction === "debit") row.type = "fee";
+  else if (isReturnedPaymentConcept(row.concept) && row.direction === "debit") {
+    row.type = "reversal";
+    row.originalType = row.originalType || "card_payment";
+  }
+  else if (isRefundConcept(row.concept) && !isReturnedPaymentConcept(row.concept)) row.type = "refund";
   else if (/(payment return|recompensas? qik|cashback|cash back)/.test(norm(row.concept))) row.type = "cashback";
   else if (isReversalConcept(row.concept)) row.type = "reversal";
   if (row.type === "cashback") row.direction = "credit";
@@ -3228,30 +3424,64 @@ function buildImportPreview(extracted, sourceKind) {
             conceptSimilar(m.concept, r.concept))));
     }
     if (suggested && !match && r.amountCents > 0 && r.type !== "reversal") {
-      match = data.movements.find((m) => !used.has(m.id) && m.type !== "reversal" &&
-        (m.accountId === suggested.id || m.toAccountId === suggested.id) &&
-        (m.amountCents === r.amountCents || m.amountCents + m.commissionCents === r.amountCents) &&
-        m.currency === r.currency && movDirection(m, suggested.id) === r.direction &&
-        Math.abs(daysBetween(m.date, r.date)) <= (r.type === "cashback" ? 45 : 4) &&
-        (conceptSimilar(m.concept, r.concept) || family(m.type) === family(r.type)));
+      const scored = data.movements.filter((m) => !used.has(m.id) && m.type !== "reversal" &&
+        m.currency === r.currency &&
+        (m.amountCents === r.amountCents || m.amountCents + (m.commissionCents || 0) === r.amountCents ||
+          m.amountCents === r.amountCents + (r.commissionCents || 0))).map((m) => {
+        let score = 0;
+        if (r.reference && m.bankRef && String(m.bankRef) === String(r.reference)) score += 100;
+        if (m.accountId === suggested.id || m.toAccountId === suggested.id) score += 30;
+        const dd = Math.abs(daysBetween(m.date, r.date));
+        if (dd === 0) score += 25; else if (dd <= 4) score += 18; else if (dd <= 10) score += 8;
+        if (movDirection(m, suggested.id) === r.direction) score += 15;
+        if (family(m.type) === family(r.type) || m.type === r.type) score += 15;
+        if (conceptSimilar(cleanImportConcept(m.concept).concept, r.concept)) score += 25;
+        if (r.reference && (m.note || "").includes(r.reference)) score += 20;
+        return { m, score, dd };
+      }).filter((x) => x.score >= 70 && (x.dd <= (r.type === "cashback" ? 45 : 10) || x.score >= 100))
+        .sort((a, b) => b.score - a.score || a.dd - b.dd);
+      match = scored[0]?.m || null;
     }
     if (match) used.add(match.id);
     const wantedCat = r.categoryName || suggestCategoryName(r.concept, r.type, r.direction);
     let cat = wantedCat ? data.categories.find((c) => norm(c.name) === norm(wantedCat) &&
       (["income", "interest", "cashback"].includes(r.type) ? c.kind === "income"
         : ["expense", "fee"].includes(r.type) ? c.kind === "expense" : true)) : null;
-    if (!cat && !["transfer", "card_payment", "reversal"].includes(r.type)) {
-      // Sin heredar categoría por palabras genéricas (refund, pago, compra…):
-      // una devolución desconocida queda Sin categoría / Revisar.
-      const stripGeneric = (x) => norm(x).replace(/\b(purchase|returns?|refund|devolucion|reembolso|pago|compra|credito|comercio|transferencia|abono|cargo)\b/g, " ").trim();
-      const prior = stripGeneric(r.concept)
-        ? data.movements.find((m) => m.categoryId != null && stripGeneric(m.concept) &&
-            conceptSimilar(stripGeneric(m.concept), stripGeneric(r.concept)))
-        : null;
+    if (!cat && r.type !== "reversal") {
+      const stripGeneric = (x) => norm(cleanImportConcept(x).concept)
+        .replace(/\b(purchase|returns?|refund|devolucion|reembolso|pago|compra|credito|comercio|transferencia|transf|abono|cargo|cuenta|tarjeta|ach|mb|a|de|desde|hacia)\b/g, " ")
+        .replace(/\s+/g, " ").trim();
+      const core = stripGeneric(r.concept);
+      const priors = core ? data.movements.filter((m) => m.categoryId != null && stripGeneric(m.concept) &&
+        conceptSimilar(stripGeneric(m.concept), core)) : [];
+      priors.sort((a, b) => (family(b.type) === family(r.type)) - (family(a.type) === family(r.type)) ||
+        String(b.date).localeCompare(String(a.date)));
+      const prior = priors[0] || null;
       if (prior) cat = data.categories.find((c) => c.id === prior.categoryId &&
-        (["income", "interest", "cashback"].includes(r.type) ? c.kind === "income" : c.kind === "expense")) || null; // refund: categoría de gasto
+        (["income", "interest", "cashback"].includes(r.type) ? c.kind === "income"
+          : ["transfer", "card_payment"].includes(r.type) ? true : c.kind === "expense")) || null;
+    }
+    if (/(cargo mensual|uso de td|manejo de cuenta|anualidad)/.test(norm(r.concept))) {
+      r.type = "fee";
+      cat = data.categories.find((c) => norm(c.name) === norm("Cargos extras")) ||
+        data.categories.find((c) => norm(c.name) === norm("Comisiones")) || cat;
     }
     let dest = null;
+    let sourceOwn = null;
+    const ownFromText = () => {
+      const hay = norm(`${r.concept} ${r.destinationName || ""} ${r.destinationBank || ""}`);
+      const last4s = [...String(r.concept).matchAll(/\b(\d{4})\b/g)].map((m) => m[1]);
+      return data.accounts.find((a) => a.id !== suggested?.id && a.last4 && last4s.includes(a.last4)) ||
+        data.accounts.find((a) => a.id !== suggested?.id && norm(a.name).length > 3 && hay.includes(norm(a.name))) ||
+        data.accounts.find((a) => {
+          if (a.id === suggested?.id) return false;
+          const bank = norm(a.bank || a.name);
+          if (!bank || !hay.includes(bank.split(" ")[0])) return false;
+          const sameBank = data.accounts.filter((x) => x.id !== suggested?.id && norm(x.bank || x.name).startsWith(bank.split(" ")[0]));
+          return sameBank.length === 1 && (r.type !== "card_payment" || a.kind === "credit");
+        }) || null;
+    };
+    if (["transfer", "card_payment"].includes(r.type) && r.direction === "credit") sourceOwn = ownFromText();
     if (["transfer", "card_payment"].includes(r.type) && r.direction === "debit") {
       const rec = suggested ? data.recurrents.find((x) => x.active && x.type === r.type &&
         x.accountId === suggested.id && x.amountCents === r.amountCents && x.toAccountId) : null;
@@ -3261,7 +3491,8 @@ function buildImportPreview(extracted, sourceKind) {
           (r.type === "card_payment" ? a.kind === "credit" : true) &&
           data.accounts.filter((x) => x.id !== suggested?.id && norm(x.bank) === norm(r.destinationBank)).length === 1) ||
         data.accounts.find((a) => a.id !== suggested?.id && r.destinationName &&
-          (norm(a.name) === norm(r.destinationName) || conceptSimilar(a.name, r.destinationName))) || null;
+          (norm(a.name) === norm(r.destinationName) || conceptSimilar(a.name, r.destinationName))) ||
+        ownFromText() || null;
     }
     const commissionCents = r.commissionSource === "documento" ? (r.commissionCents || 0)
       : ["transfer", "card_payment", "loan_payment"].includes(r.type) && r.direction === "debit" && suggested
@@ -3281,7 +3512,7 @@ function buildImportPreview(extracted, sourceKind) {
       commissionCents: r.type === "reversal" ? 0 : commissionCents,
       commissionSource: r.commissionSource || (commissionCents > 0 ? "banco" : ""),
       categoryName: cat ? cat.name : "",
-      categoryId: ["card_payment", "transfer"].includes(r.type) ? null : (cat?.id ?? null),
+      categoryId: cat?.id ?? null,
       matchMovementId: match?.id ?? null,
       matchLabel: match
         ? (r.isAccumulatedGain && match.amountCents !== r.amountCents
@@ -3291,6 +3522,7 @@ function buildImportPreview(extracted, sourceKind) {
               : "Ya registrado")
         : "",
       toAccountId: r.suggestedToAccountId ?? dest?.id ?? null,
+      sourceAccountId: r.sourceAccountId ?? sourceOwn?.id ?? null,
       include: r.currency === extracted.currency,
     };
     if (out.type === "reversal" && !out.matchMovementId) {
@@ -3401,6 +3633,7 @@ function buildImportPreview(extracted, sourceKind) {
 
 
 function confirmAfiStatement({ accountId, afi, source }) {
+  snapshotForUndo();
   const acc = tables.accounts.find((a) => a.id === accountId && !a._del);
   if (!acc) throw new Error("Elige la cuenta AFI.");
   if (!afi?.complete) throw new Error("Faltan fecha, cuota, cuotas o saldo AFI.");
@@ -3567,7 +3800,7 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
         originalType, originalReference: r.originalReference || "",
         accountId, toAccountId, thirdParty: 0,
         categoryId: r.categoryId ?? (!r.categoryTouched ? (original?.categoryId ?? null) : null),
-        debtId, goalId, concept: r.concept, note: "",
+        debtId, goalId, concept: r.concept, note: r.note || (r.reference ? `Ref. ${r.reference}` : ""),
         currency: r.currency ?? currency, source, confirmedBank: 1,
         bankRef: r.reference || "",
         affectsBalance: asHistory || (original && !original.affectsBalance) ? 0 : 1,
@@ -3596,13 +3829,22 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
         m.type === "interest" && /(ganancia|rendimiento)/i.test(m.concept));
     }
     if (!match) {
-      match = existing.find((m) => !claimed.has(m.id) && m.type !== "reversal" &&
-        (m.accountId === acc.id || m.toAccountId === acc.id) &&
-        (m.amountCents === r.amountCents || m.amountCents + m.commissionCents === r.amountCents) &&
-        m.currency === (r.currency ?? currency) && directionOf(m) === r.direction &&
-        Math.abs(daysBetween(m.date, r.date)) <= (r.type === "cashback" ? 45 : 4) &&
-        (conceptSimilar(m.concept, r.concept) || family(m.type) === family(r.type) ||
-          (r.reference && m.bankRef === r.reference)));
+      const scored = existing.filter((m) => !claimed.has(m.id) && m.type !== "reversal" &&
+        m.currency === (r.currency ?? currency) &&
+        (m.amountCents === r.amountCents || m.amountCents + (m.commissionCents || 0) === r.amountCents ||
+          m.amountCents === r.amountCents + (r.commissionCents || 0))).map((m) => {
+        let score = 0;
+        if (r.reference && m.bankRef && String(m.bankRef) === String(r.reference)) score += 100;
+        if (m.accountId === acc.id || m.toAccountId === acc.id) score += 30;
+        const dd = Math.abs(daysBetween(m.date, r.date));
+        if (dd === 0) score += 25; else if (dd <= 4) score += 18; else if (dd <= 10) score += 8;
+        if (directionOf(m) === r.direction) score += 15;
+        if (family(m.type) === family(r.type) || m.type === r.type) score += 15;
+        if (conceptSimilar(cleanImportConcept(m.concept).concept, r.concept)) score += 25;
+        return { m, score, dd };
+      }).filter((x) => x.score >= 70 && (x.dd <= (r.type === "cashback" ? 45 : 10) || x.score >= 100))
+        .sort((a, b) => b.score - a.score || a.dd - b.dd);
+      match = scored[0]?.m || null;
     }
     if (match) {
       claimed.add(match.id);
@@ -3655,19 +3897,20 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
           ? movementEffect(beforeDest, match) : 0;
         let type = r.type;
         const destAcc = visible("accounts").find((a) => a.id === r.toAccountId);
-        if (acc.kind !== "credit" && type === "card_payment" && destAcc?.kind !== "credit") {
-          type = r.direction === "credit" ? "income" : "expense";
+        if (acc.kind !== "credit" && type === "card_payment" && r.direction === "debit" && destAcc?.kind !== "credit") {
+          throw new Error("Elige la tarjeta destino del pago; no se guardará como gasto.");
         }
+        if (r.categoryId == null && match.categoryId != null) r = { ...r, categoryId: match.categoryId };
         const enters = r.direction === "credit" && ["card_payment", "transfer"].includes(type);
         match.date = r.date;
         match.type = type;
         match.amountCents = r.amountCents;
         match.commissionCents = commissionApplies(type) ? (r.commissionCents || 0) : 0;
-        match.accountId = enters ? null : acc.id;
+        match.accountId = enters ? (r.sourceAccountId && r.sourceAccountId !== acc.id ? r.sourceAccountId : null) : acc.id;
         match.toAccountId = enters ? acc.id
           : (["transfer", "card_payment"].includes(type) ? (r.toAccountId ?? null) : null);
         match.thirdParty = type === "transfer" && !enters && !r.toAccountId ? 1 : 0;
-        match.categoryId = ["card_payment", "transfer"].includes(type) ? null : (r.categoryId ?? null);
+        match.categoryId = r.categoryId ?? null;
         match.concept = r.concept;
         match.currency = r.currency ?? currency;
         if (type === "interest") {
@@ -3710,8 +3953,8 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
     if (destAcc && destAcc.id === acc.id) throw new Error("Origen y destino son la misma cuenta.");
     if (destAcc && destAcc.currency !== acc.currency) throw new Error("Destino en otra moneda.");
     let type = r.type;
-    if (!isCreditCard && type === "card_payment" && destAcc?.kind !== "credit") {
-      type = r.direction === "credit" ? "income" : "expense";
+    if (!isCreditCard && type === "card_payment" && r.direction === "debit" && destAcc?.kind !== "credit") {
+      throw new Error("Elige la tarjeta destino del pago; no se guardará como gasto.");
     }
     const enters = r.direction === "credit" && ["card_payment", "transfer"].includes(type);
     const refundOriginal = type === "refund"
@@ -3720,7 +3963,7 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
     const row = {
       id: nextId("movements"), date: r.date, type, amountCents: r.amountCents,
       commissionCents: commissionApplies(type) ? (r.commissionCents || 0) : 0,
-      accountId: enters ? null : acc.id,
+      accountId: enters ? (r.sourceAccountId && r.sourceAccountId !== acc.id ? r.sourceAccountId : null) : acc.id,
       toAccountId: enters ? acc.id : (["transfer", "card_payment"].includes(type) ? (r.toAccountId ?? null) : null),
       thirdParty: type === "transfer" && !enters && !r.toAccountId ? 1 : 0,
       interestGrossCents: type === "interest" && isBankInterestAccount(acc) && r.grossCents != null
@@ -3729,12 +3972,12 @@ function confirmImport({ accountId, currency, asHistory, closingCents, periodEnd
         : (type === "interest" ? r.amountCents : 0),
       interestTaxCents: type === "interest" && isBankInterestAccount(acc) ? (r.withholdingCents || 0) : 0,
       interestTaxBps: type === "interest" && isBankInterestAccount(acc) ? accountTaxBps(acc) : 0,
-      categoryId: ["card_payment", "transfer"].includes(type) ? null : r.categoryId,
+      categoryId: r.categoryId,
       commissionReversedCents: 0,
       linkedMovementId: refundOriginal?.id ?? null,
       originalMovementId: refundOriginal?.id ?? null,
       originalType: refundOriginal?.type || "",
-      debtId: null, goalId: null, concept: r.concept, note: "",
+      debtId: null, goalId: null, concept: r.concept, note: r.note || (r.reference ? `Ref. ${r.reference}` : ""),
       currency: r.currency ?? currency, source, confirmedBank: 1,
       bankRef: r.reference || "", affectsBalance: rowAffectsBalance,
       createdAt: new Date().toISOString(), _del: 0,
@@ -3892,6 +4135,7 @@ function movementListHtml(movs, data, emptyText) {
           m.commissionCents > 0 ? `comisión ${fmt(m.commissionCents, m.currency)}` : "",
           m.type === "reversal" && m.commissionReversedCents > 0
             ? `comisión devuelta ${fmt(m.commissionReversedCents, m.currency)}` : "",
+          !m.affectsBalance ? "historial" : "",
         ].filter(Boolean).join(" · ");
         return `<div class="mov">${icon(movementIcon(m.type), 24)}
           <button type="button" class="main" aria-label="Editar ${esc(m.concept || TYPE_LABEL[m.type])}" data-action="edit-movement" data-id="${m.id}">
@@ -3912,22 +4156,27 @@ function upcomingHtml(data) {
     .sort((a, b) => a.nextDate.localeCompare(b.nextDate) || a.sort - b.sort);
   const accById = new Map(data.accounts.map((a) => [a.id, a]));
   const goalById = new Map(data.goals.map((g) => [g.id, g]));
+  const occById = new Map(items.map((r) => [r.id, recurrentOccurrencesUntil(r, `${horizonMonth}-31`)]));
+  const totalById = new Map(items.map((r) => [r.id,
+    occById.get(r.id).reduce((sum, o) => sum + recurrentTotalCents(r, o.amountCents, accById), 0)]));
   const projected = new Map(data.accounts.map((a) => [a.id, a.balanceCents]));
   const insufficient = new Map();
-  for (const r of items) {
+  const events = items.flatMap((r) => occById.get(r.id).map((o) => ({ r, ...o })))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  for (const { r, amountCents } of events) {
     const src = r.accountId != null ? accById.get(r.accountId) : undefined;
     const dst0 = r.toAccountId != null ? accById.get(r.toAccountId) : undefined;
-    const total = recurrentTotalCents(r, r.amountCents, src, dst0);
+    const total = recurrentTotalCents(r, amountCents, src, dst0);
     if (src && src.kind !== "credit" && r.type !== "income" && (projected.get(src.id) ?? 0) < total) {
       insufficient.set(r.id, `${shortAccountName(src.name)} no alcanza`);
     }
     if (r.type === "income") {
-      if (src) projected.set(src.id, (projected.get(src.id) ?? 0) + r.amountCents);
+      if (src) projected.set(src.id, (projected.get(src.id) ?? 0) + amountCents);
     } else {
       if (src) projected.set(src.id, (projected.get(src.id) ?? 0) - total);
       const dst = r.toAccountId != null ? accById.get(r.toAccountId) : undefined;
       if (dst && ["transfer", "card_payment"].includes(r.type)) {
-        projected.set(dst.id, (projected.get(dst.id) ?? 0) + (dst.kind === "credit" ? -r.amountCents : r.amountCents));
+        projected.set(dst.id, (projected.get(dst.id) ?? 0) + (dst.kind === "credit" ? -amountCents : amountCents));
       }
     }
   }
@@ -3939,7 +4188,7 @@ function upcomingHtml(data) {
       <span class="small dim" style="font-weight:500">hasta ${monthNameOnly(horizonMonth)}</span></p>
     ${items.length === 0 ? `<p class="small dim" style="margin-top:.5rem">Sin compromisos hasta ${monthNameOnly(horizonMonth)}.</p>` : ""}
     ${groups.map(({ kind, list }) => `<details ${foldAttrs(`viene-${kind}`)}><div class="up-group">
-      <summary class="up-head fold-head"><span>${RECURRENT_KIND_LABEL[kind]}</span><span>${fmt(list.reduce((s, r) => s + recurrentTotalCents(r, r.amountCents, accById), 0))}</span><span class="fold-arrow" aria-hidden="true">▾</span></summary>
+      <summary class="up-head fold-head"><span>${RECURRENT_KIND_LABEL[kind]}</span><span>${fmt(list.reduce((s, r) => s + (totalById.get(r.id) || 0), 0))}</span><span class="fold-arrow" aria-hidden="true">▾</span></summary>
       ${list.map((r) => {
         const src = r.accountId != null ? accById.get(r.accountId) : undefined;
         const dst = r.toAccountId != null ? accById.get(r.toAccountId) : undefined;
@@ -3950,10 +4199,10 @@ function upcomingHtml(data) {
         return `<button type="button" class="up-item" data-action="goto" data-tab="plan" aria-label="Ver ${esc(r.name)} en el Mapa">
           <span style="display:flex;gap:.5rem;min-width:0">${icon("recurrent", 20)}<span style="min-width:0">
             <span class="name">${esc(r.name)}</span>
-            <span class="meta">${dateLabel(r.nextDate)}${r.nextDate < data.today ? " · vencido" : ""}${route ? ` · ${esc(route)}` : ""}${effCommission > 0 ? ` · incluye ${fmt(effCommission)} comisión` : ""}</span>
+            <span class="meta">${dateLabel(r.nextDate)}${(occById.get(r.id)?.length || 1) > 1 ? ` · ×${occById.get(r.id).length} hasta ${monthNameOnly(horizonMonth)}` : ""}${r.nextDate < data.today ? " · vencido" : ""}${route ? ` · ${esc(route)}` : ""}${effCommission > 0 ? ` · incluye ${fmt(effCommission)} comisión` : ""}</span>
             ${warn ? `<span class="warn-text" style="display:block">${esc(warn)}</span>` : ""}
           </span></span>
-          <span class="bold">${fmt(r.amountCents + effCommission)}</span>
+          <span class="bold">${fmt(totalById.get(r.id) || (r.amountCents + effCommission))}</span>
         </button>`;
       }).join("")}
     </div></details>`).join("")}
@@ -3984,15 +4233,17 @@ function calderoHtml(data) {
     <div class="hero">
       <p class="kicker">${icon("sparkle", 18)} Te queda</p>
       <p class="left ${s.leftCents < 0 ? "neg" : ""}">${fmt(s.leftCents)}</p>
-      ${month === currentMonth && s.pendingCount > 0 ? `<p class="small dim" style="margin-top:.5rem">Líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} de este mes (${fmt(s.pendingCents)})</p>` : ""}
+      ${month === currentMonth && s.pendingCount > 0 ? `<p class="small dim" style="margin-top:.5rem">Líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} vencidos/este mes (${fmt(s.pendingCents)})${s.expectedIncomeCurrentCents > 0 ? ` · sin contar entra ${fmt(s.expectedIncomeCurrentCents)} · con eso ${fmt(s.leftCents + s.expectedIncomeCurrentCents)}` : ""}</p>` : ""}
+      ${month > currentMonth ? `<p class="small dim" style="margin-top:.5rem">Líquido + entra ${fmt(s.projectedIncomeCents)} − compromisos ${fmt(s.pendingCents + s.projectedPendingCents)}</p>` : ""}
       <div class="flow-grid">
-        <button type="button" class="flow in" data-action="goto" data-tab="movimientos">
+        <button type="button" class="flow in" data-action="goto" data-tab="movimientos" data-flow="in">
           <span class="lbl green">${icon("income", 20)} Entró</span><span class="amt green">${fmt(s.incomeCents)}</span>
         </button>
-        <button type="button" class="flow out" data-action="goto" data-tab="movimientos">
+        <button type="button" class="flow out" data-action="goto" data-tab="movimientos" data-flow="out">
           <span class="lbl red">${icon("expense", 20)} Salió</span><span class="amt red">${fmt(s.expenseCents)}</span>
         </button>
       </div>
+      ${(s.historyIncomeCents > 0 || s.historyExpenseCents > 0) ? `<p class="tiny dim" style="margin-top:.4rem">Sin historial${s.historyIncomeCents > 0 ? ` · historial entró ${fmt(s.historyIncomeCents)}` : ""}${s.historyExpenseCents > 0 ? ` · historial salió ${fmt(s.historyExpenseCents)}` : ""}</p>` : ""}
       <div class="mini-grid">
         <div class="mini"><p class="dim">Líquido</p><p class="v">${fmt(s.liquidDopCents)}</p></div>
         <div class="mini"><p class="dim">Invertido</p><p class="v">${fmt(s.investedDopCents)}</p></div>
@@ -4095,9 +4346,17 @@ function cofresHtml(data) {
 }
 
 function libroHtml(data) {
+  const flowMatch = (m) => {
+    if (!m.affectsBalance || m.currency !== "DOP") return false;
+    if (libFilter.type === "flow-in") return ["income", "interest"].includes(m.type) ||
+      (m.type === "reversal" && reversalIncomeCompensationCents(m) < 0);
+    if (libFilter.type === "flow-out") return ["expense", "fee", "refund", "reversal"].includes(m.type) ||
+      isThirdPartyTransfer(m) || (commissionApplies(m.type) && m.commissionCents > 0);
+    return true;
+  };
   const movs = data.movements.filter((m) =>
     m.date.startsWith(month) &&
-    (libFilter.type === "all" || m.type === libFilter.type) &&
+    (libFilter.type === "all" || (libFilter.type.startsWith("flow-") ? flowMatch(m) : m.type === libFilter.type)) &&
     (libFilter.account === "all" || m.accountId === Number(libFilter.account) || m.toAccountId === Number(libFilter.account)) &&
     (!libFilter.query || `${m.concept} ${m.note}`.toLowerCase().includes(libFilter.query.toLowerCase())));
   return `<section>
@@ -4112,6 +4371,8 @@ function libroHtml(data) {
       <label class="field"><span>${icon("filter", 15)} Tipo</span>
         <select class="input" id="lib-type" aria-label="Filtrar por tipo">
           <option value="all">Todos</option>
+          <option value="flow-in" ${libFilter.type === "flow-in" ? "selected" : ""}>Entró</option>
+          <option value="flow-out" ${libFilter.type === "flow-out" ? "selected" : ""}>Salió</option>
           ${Object.entries(TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${libFilter.type === k ? "selected" : ""}>${v}</option>`).join("")}
         </select></label>
       <label class="field"><span>${icon("chest", 15)} Cuenta</span>
@@ -4144,7 +4405,7 @@ function mapaHtml(data) {
       }
       continue;
     }
-    const isIn = ["income", "interest", "cashback"].includes(m.type);
+    const isIn = ["income", "interest"].includes(m.type);
     const isOut = ["expense", "fee", "refund"].includes(m.type) || isThirdPartyTransfer(m);
     if (!isIn && !isOut) continue;
     const signedAmt = m.type === "refund" ? -m.amountCents : m.amountCents + m.commissionCents;
@@ -4184,15 +4445,20 @@ function mapaHtml(data) {
   }
   const incomeCats = data.categories.filter((c) => c.kind === "income");
   const expenseCats = data.categories.filter((c) => c.kind === "expense");
-  const totalReceived = incomeCats.reduce((s, c) => s + (receivedByCat.get(c.id) ?? 0), 0);
+  const isPast = month < data.today.slice(0, 7);
+  const doneOf = (c) => {
+    const base = c.kind === "income" ? receivedByCat.get(c.id) ?? 0 : spentByCat.get(c.id) ?? 0;
+    return isPast ? base + (historyByCat.get(c.id) ?? 0) : base;
+  };
+  const totalReceived = incomeCats.reduce((s, c) => s + doneOf(c), 0);
   const totalExpected = incomeCats.reduce((s, c) => s + (expectedByCat.get(c.id) ?? 0), 0);
-  const totalSpent = expenseCats.reduce((s, c) => s + (spentByCat.get(c.id) ?? 0), 0);
+  const totalSpent = expenseCats.reduce((s, c) => s + doneOf(c), 0);
   const totalLimit = expenseCats.reduce((s, c) => s + c.budgetCents + (extraByCat.get(c.id)?.cents ?? 0), 0);
   const currentMonth = data.today.slice(0, 7);
   const monthTag = month > currentMonth ? "proyección" : month < currentMonth ? "historial" : "mes actual";
   const renderCategory = (c) => {
     const isIncome = c.kind === "income";
-    const done = isIncome ? receivedByCat.get(c.id) ?? 0 : spentByCat.get(c.id) ?? 0;
+    const done = doneOf(c);
     const extra = extraByCat.get(c.id);
     const target = isIncome ? expectedByCat.get(c.id) ?? 0 : c.budgetCents + (extra?.cents ?? 0);
     const history = historyByCat.get(c.id) ?? 0;
@@ -4210,7 +4476,7 @@ function mapaHtml(data) {
       <p class="small right ${target > 0 || done > 0 ? "bold" : "dim"}">${amountText}</p>
       ${target > 0 ? `<div class="bar thin"><div style="width:${pct}%;background:${!isIncome && pct >= 100 ? "#e63946" : esc(c.color)}"></div></div>` : ""}
       ${!isIncome && extra && extra.names.length ? `<p class="tiny dim" style="margin-top:.4rem">${extra.dueNames.length ? `Incluye ${esc(extra.dueNames.join(", "))} este mes` : `${esc(extra.names.join(", "))} no toca este mes`}</p>` : ""}
-      ${history > 0 ? `<p class="tiny dim" style="margin-top:.4rem">Historial ya en tu saldo: ${fmt(history)}</p>` : ""}
+      ${!isPast && history !== 0 ? `<p class="tiny dim" style="margin-top:.4rem">Historial ya en tu saldo: ${fmt(history)}</p>` : ""}
     </div>`;
   };
   const accName = (id) => data.accounts.find((a) => a.id === id)?.name || "";
@@ -4221,13 +4487,13 @@ function mapaHtml(data) {
         <button type="button" class="btn-soft" aria-label="Mes siguiente" data-action="month" data-delta="1">${icon("chevR", 18)}</button>
       </div></div>
     <p class="bold" style="margin-bottom:1rem"><span>${monthLabel(month)}</span> <span class="dim" style="font-weight:500">· ${monthTag}</span></p>
-    <details ${foldAttrs("mapa-ingresos")}><summary class="section-head fold-head" style="margin-top:0"><h3>${icon("income", 20)} Ingresos esperados</h3><span class="small dim">recibido / esperado</span><span class="fold-arrow">▾</span></summary>
+    <details ${foldAttrs("mapa-ingresos")}><summary class="section-head fold-head" style="margin-top:0"><h3>${icon("income", 20)} Ingresos esperados</h3><span class="small dim">${isPast ? "recibido con historial / esperado" : "recibido sin historial / esperado"}</span><span class="fold-arrow">▾</span></summary>
     <div class="grid-gap">${incomeCats.map(renderCategory).join("")}</div>
-    ${(totalExpected > 0 || totalReceived > 0) ? `<p class="total-line">Total ${fmt(totalReceived)} / ${fmt(totalExpected)}</p>` : ""}</details>
-    <details ${foldAttrs("mapa-presupuesto")}><summary class="section-head fold-head"><h3>${icon("tag", 20)} Presupuesto de gastos</h3><span class="small dim">gastado / límite</span><span class="fold-arrow">▾</span></summary>
+    ${(totalExpected > 0 || totalReceived > 0) ? `<p class="total-line">Total ${fmt(totalReceived)}${totalExpected > 0 ? ` / ${fmt(totalExpected)}` : ""}</p>` : ""}</details>
+    <details ${foldAttrs("mapa-presupuesto")}><summary class="section-head fold-head"><h3>${icon("tag", 20)} Presupuesto de gastos</h3><span class="small dim">${isPast ? "gastado con historial / límite" : "gastado sin historial / límite"}</span><span class="fold-arrow">▾</span></summary>
     <button type="button" class="btn-soft" data-action="new-category" style="margin-bottom:.5rem">${icon("plus", 16)} Categoría</button>
     <div class="grid-gap">${expenseCats.map(renderCategory).join("")}</div>
-    ${(totalLimit > 0 || totalSpent > 0) ? `<p class="total-line">Total ${fmt(totalSpent)} / ${fmt(totalLimit)}</p>` : ""}</details>
+    ${(totalLimit > 0 || totalSpent > 0) ? `<p class="total-line">Total ${fmt(totalSpent)}${totalLimit > 0 ? ` / ${fmt(totalLimit)}` : ""}</p>` : ""}</details>
     <details ${foldAttrs("mapa-recurrentes")}><summary class="section-head fold-head"><h3>${icon("recurrent", 20)} Recurrentes y compromisos</h3><span class="fold-arrow">▾</span></summary>
     <button type="button" class="btn-soft" data-action="new-recurrent" style="margin-bottom:.5rem">${icon("plus", 16)} Recurrente</button>
     <div class="grid-gap">
@@ -4776,7 +5042,7 @@ function openMovementForm(preset = {}) {
     }
     try { localStorage.removeItem("pocima-borrador-movimiento"); } catch { /* nada */ }
     sheetHtml = "";
-    announceChange({ count: 1, unit: "movimiento", doneKey: p.id ? "movimiento-actualizado" : "movimiento-registrado", done: (c) => c === 1 ? (p.id ? "1 movimiento actualizado." : "1 movimiento registrado.") : `${c} movimientos ${p.id ? "actualizados" : "registrados"}.` });
+    announceChange({ count: 1, unit: "movimiento", undo: true, doneKey: p.id ? "movimiento-actualizado" : "movimiento-registrado", done: (c) => c === 1 ? (p.id ? "1 movimiento actualizado." : "1 movimiento registrado.") : `${c} movimientos ${p.id ? "actualizados" : "registrados"}.` });
     render();
   });
 }
@@ -4938,7 +5204,7 @@ function openAccountForm(account) {
       });
     } catch (ex) { return err(ex.message); }
     sheetHtml = "";
-    announceChange({ count: 1, unit: "cambio", done: "Cuenta guardada.", doneKey: "cuenta" });
+    announceChange({ count: 1, unit: "cambio", done: "Cuenta guardada.", undo: true, doneKey: "cuenta" });
     render();
   });
 }
@@ -4991,7 +5257,7 @@ function openCategoryForm(category) {
       saveRecurrent({ ...linkedIncome, amountCents: cents });
     }
     sheetHtml = "";
-    announceChange({ count: 1, unit: "cambio", done: "Categoría guardada.", doneKey: "categoria" });
+    announceChange({ count: 1, unit: "cambio", done: "Categoría guardada.", undo: true, doneKey: "categoria" });
     render();
   });
 }
@@ -5103,7 +5369,7 @@ function openRecurrentForm(recurrent) {
       });
     } catch (ex) { return err(ex.message); }
     sheetHtml = "";
-    announceChange({ count: 1, unit: "cambio", done: "Recurrente guardado.", doneKey: "recurrente" });
+    announceChange({ count: 1, unit: "cambio", done: "Recurrente guardado.", undo: true, doneKey: "recurrente" });
     render();
   });
 }
@@ -5162,7 +5428,7 @@ function openDebtForm(debt) {
       currency: "DOP", note: String(fd.get("note") || "").trim(),
     });
     sheetHtml = "";
-    announceChange({ count: 1, unit: "cambio", done: status === "settled" ? "Préstamo saldado guardado." : "Préstamo guardado.", doneKey: "prestamo" });
+    announceChange({ count: 1, unit: "cambio", done: status === "settled" ? "Préstamo saldado guardado." : "Préstamo guardado.", doneKey: "prestamo", undo: true });
     render();
   });
 }
@@ -5200,7 +5466,7 @@ function openGoalForm(goal) {
       note: String(fd.get("note") || "").trim(), color: g?.color ?? "#f6c6d8",
     });
     sheetHtml = "";
-    announceChange({ count: 1, unit: "cambio", done: "Meta guardada.", doneKey: "meta" });
+    announceChange({ count: 1, unit: "cambio", done: "Meta guardada.", undo: true, doneKey: "meta" });
     render();
   });
 }
@@ -5778,10 +6044,12 @@ document.addEventListener("click", async (e) => {
   const data = deriveState(month);
   try {
     switch (action) {
-      case "goto": tab = btn.dataset.tab; sheetHtml = ""; render(); break;
+      case "goto":
+        if (btn.dataset.flow) libFilter = { query: "", account: "all", type: `flow-${btn.dataset.flow}` };
+        tab = btn.dataset.tab; sheetHtml = ""; render(); break;
       case "month": month = shiftMonth(month, Number(btn.dataset.delta)); render(); break;
       case "dismiss-notice": finishNotice(); break;
-      case "undo": finishNotice({ keepUndo: true }); doUndo(); break;
+      case "undo": { const snap = noticeActive?.undoSnapshot || undoSnapshot; finishNotice({ keepUndo: true }); doUndo(snap); break; }
       case "close-sheet": hechizo = null; closeSheet(); break;
       case "install":
         if (deferredInstall) {
@@ -5833,7 +6101,7 @@ document.addEventListener("click", async (e) => {
       case "edit-recurrent": openRecurrentForm(data.recurrents.find((r) => r.id === Number(btn.dataset.id))); break;
       case "register-recurrent":
         registerRecurrent(Number(btn.dataset.id));
-        announceChange({ count: 1, unit: "movimiento", doneKey: "movimiento-registrado",
+        announceChange({ count: 1, unit: "movimiento", undo: true, doneKey: "movimiento-registrado",
           done: (c) => c === 1 ? "1 movimiento registrado." : `${c} movimientos registrados.` });
         render();
         break;
@@ -5843,7 +6111,7 @@ document.addEventListener("click", async (e) => {
       case "edit-goal": openGoalForm(data.goals.find((g) => g.id === Number(btn.dataset.id))); break;
       case "apply-cashback": {
         const total = applyCashback(btn.dataset.ids.split(",").map(Number));
-        announceChange({ count: btn.dataset.ids.split(",").length, unit: "movimiento", done: `Cashback acreditado: ${fmt(total)}`, doneKey: "cashback" });
+        announceChange({ count: btn.dataset.ids.split(",").length, unit: "movimiento", done: `Cashback acreditado: ${fmt(total)}`, doneKey: "cashback", undo: true });
         render();
         break;
       }
@@ -5898,7 +6166,7 @@ document.addEventListener("click", async (e) => {
       }
       case "logout": await firebaseLogout(); break;
       case "sync-now":
-        finishNotice();
+        finishNotice({ keepUndo: true });
         if (syncNoticeWaiters.length) { void syncNow(); }
         else if (queue.length) announceChange({ count: queue.length, unit: "cambio", done: "Sincronizado.", doneKey: "sesion" });
         else { void syncNow(); setNotice("Sincronizado."); }
@@ -5954,7 +6222,7 @@ document.addEventListener("click", async (e) => {
           accountId: Number(hechizo.accountId), afi: hechizo.preview.afi, source: hechizo.sourceKind,
         });
         hechizo = null; sheetHtml = "";
-        announceChange({ count: 1, unit: "cambio", done: res.delta === 0 ? "AFI ya estaba actualizado ✓" : `AFI actualizado · ${fmt(res.balanceCents)}`, doneKey: "afi" });
+        announceChange({ count: 1, unit: "cambio", done: res.delta === 0 ? "AFI ya estaba actualizado ✓" : `AFI actualizado · ${fmt(res.balanceCents)}`, doneKey: "afi", undo: true });
         render(); break;
       }
       case "hz-add-row": {
