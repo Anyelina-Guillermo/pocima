@@ -339,7 +339,9 @@ async function idbLoadQueue() {
     if (!Array.isArray(stored)) return;
     // Fusiona: por registro gana la operación de mayor versión.
     const byKey = new Map(queue.map((q) => [`${q.table}:${q.id}`, q]));
+    const uid = (typeof FB !== "undefined" && FB.user?.uid) || localOwner() || "";
     for (const op of stored) {
+      if (op.ownerUid && uid && op.ownerUid !== uid) continue; // cola de otra cuenta nunca se mezcla
       const key = `${op.table}:${op.id}`;
       const current = byKey.get(key);
       if (!current || (op.version || 0) > (current.version || 0)) byKey.set(key, op);
@@ -371,7 +373,8 @@ function enqueue(table, id, clientRef, extra = {}) {
   queue.push({
     opId: `${table}:${id}:${version}`, table, id, version,
     updatedAt: row?._u ?? nowMs(), clientRef: clientRef || "",
-    queuedAt: new Date().toISOString(), attempts: 0, state: "pending", lastError: "", ...extra,
+    queuedAt: new Date().toISOString(), attempts: 0, state: "pending", lastError: "",
+    ownerUid: (typeof FB !== "undefined" && FB.user?.uid) || (typeof localOwner === "function" ? localOwner() : "") || "", ...extra,
   });
 }
 function markChanged(table, row) {
@@ -392,8 +395,13 @@ function sortedVisible() {
     recurrents: by(visible("recurrents"), (a, b) => a.nextDate.localeCompare(b.nextDate) || (a.sort - b.sort)),
   };
 }
+let lastGeneratedId = 0;
 function nextId(table) {
-  return tables[table].reduce((max, r) => Math.max(max, r.id || 0), 0) + 1;
+  const maxExisting = tables[table].reduce((max, r) => Math.max(max, r.id || 0), 0);
+  // Único entre equipos offline: marca de tiempo + azar, nunca max+1 a secas.
+  const candidate = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+  lastGeneratedId = Math.max(candidate, maxExisting + 1, lastGeneratedId + 1);
+  return lastGeneratedId;
 }
 /* Categorías duplicadas (plantilla + creadas/importadas/sincronizadas):
    una sola por nombre+tipo. Fusiona sin perder movimientos ni límite:
@@ -828,7 +836,7 @@ function recurrentOccurrenceInMonth(r, monthStr) {
       date = addDays(r.nextDate, k * Math.max(1, r.everyDays));
     }
     if (date > monthEnd) return null;
-    if (date >= monthStart) return { date, amountCents: r.amountCents + r.stepCents * k };
+    if (date >= monthStart) return { date, amountCents: r.amountCents + (r.stepCents || 0) * k };
   }
   return null;
 }
@@ -848,7 +856,7 @@ function recurrentOccurrencesUntil(r, endDate) {
       date = `${yy}-${String(mm).padStart(2, "0")}-${String(Math.min(nd, last)).padStart(2, "0")}`;
     } else date = addDays(r.nextDate, k * Math.max(1, r.everyDays));
     if (date > endDate) break;
-    out.push({ date, amountCents: r.amountCents + r.stepCents * k });
+    out.push({ date, amountCents: r.amountCents + (r.stepCents || 0) * k });
   }
   return out;
 }
@@ -1040,8 +1048,7 @@ function deriveState(monthStr) {
       activeDebtCents: debts.filter((d) => d.status !== "settled").reduce((s, d) => s + Math.max(0, d.balanceCents), 0),
       leftCents: isPastMonth ? closingLiquidDopCents
         : monthStr > currentMonth
-          ? liquidDopCents - pendingCents + expectedIncomeCurrentCents +
-            projectedIncome.reduce((s, p) => s + p.amountCents, 0) -
+          ? liquidDopCents - pendingCents -
             projected.reduce((s, p) => s + p.impact, 0)
           : liquidDopCents - pendingCents,
       liquidDopCents: isPastMonth ? closingLiquidDopCents : liquidDopCents,
@@ -1658,6 +1665,16 @@ function importBackupText(text, mode = "replace") {
     if (name === "movements") { r.type = normalizeType(r.type); if (!isValidDate(r.date) || !Number.isFinite(r.amountCents)) throw new Error("Respaldo dañado: movimiento inválido."); }
   }
   if (typeof pendingClaimUid !== "undefined" && pendingClaimUid) throw new Error("Primero decide si los datos de este teléfono son tuyos.");
+  // Prevalidación completa ANTES de tocar nada (transaccional): referencias
+  // dentro del respaldo o, en fusionar, también en lo actual.
+  const known = {};
+  for (const name of TABLES) known[name] = new Set([...t[name].map((r) => r.id),
+    ...(mode === "merge" ? tables[name].filter((r) => !r._del).map((r) => r.id) : [])]);
+  for (const m of t.movements) {
+    if (m.accountId != null && !known.accounts.has(m.accountId)) throw new Error("Respaldo dañado: movimiento sin cuenta.");
+    if (m.toAccountId != null && !known.accounts.has(m.toAccountId)) throw new Error("Respaldo dañado: destino sin cuenta.");
+    if (m.categoryId != null && !known.categories.has(m.categoryId)) throw new Error("Respaldo dañado: categoría inexistente.");
+  }
   snapshotForUndo();
   if (FB.user?.uid) setLocalOwner(FB.user.uid);
   // Importación = lote inicial permitido, marcado como importación en
@@ -1702,7 +1719,9 @@ function importBackupText(text, mode = "replace") {
   saveLocal();
   scheduleSync();
   migrateRefunds();
-  return { accounts: t.accounts.length, movements: t.movements.length, changed };
+  render();
+  return { accounts: t.accounts.length, movements: t.movements.length, changed,
+    exportedAt: parsed.exportedAt || "", counts: Object.fromEntries(TABLES.map((n) => [n, t[n].length])) };
 }
 function startBlank() {
   const cats = [
@@ -1731,6 +1750,10 @@ function startBlank() {
 
 function resetBlankTotal(typed="") {
   if (String(typed).trim().toUpperCase() !== "BORRAR") throw new Error("Escribe BORRAR para confirmar.");
+  // El reset borra datos, NUNCA la sesión: dueño y sesión quedan intactos.
+  const keepUid = FB.user?.uid || savedSession?.uid || localOwner() || "";
+  const keepEmail = FB.user?.email || savedSession?.email || "";
+  if (keepUid) { setLocalOwner(keepUid); rememberSession({ uid: keepUid, email: keepEmail }); pendingClaimUid = ""; }
   snapshotForUndo(); const stamp=nowMs(); let changed=0;
   for(const name of TABLES) for(const row of tables[name]){ if(!row._del){row._del=1;row.deletedAt=new Date().toISOString();row._v=(row._v||0)+1;row._u=stamp;enqueue(name,row.id,"",{resetBatch:true});changed++;} }
   enqueue("meta","settings","",{resetBatch:true,version:stamp,meta:{app:"pocima",version:2,blankAt:new Date().toISOString(),blankGeneration:stamp}});
@@ -1764,6 +1787,7 @@ async function refreshAfi() {
       if (!best || date > best.date) best = { valor, date };
     }
     if (!best || best.date <= acc.quotaDate) return { updated: false, balanceCents: current };
+    snapshotForUndo();
     const newBalance = Math.round((acc.unitsMicro / 1e6) * best.valor * 100);
     const delta = newBalance - current;
     acc.quotaValueMicro = Math.round(best.valor * 1e6);
@@ -1932,7 +1956,9 @@ function firestoreAdapter(uid, mods) {
       return snap.exists() ? snap.data() : null;
     },
     async put(table, id, data) {
-      await mods.setDoc(ref(table, id), JSON.parse(JSON.stringify(data)));
+      const { _serverAt, ...rest } = data;
+      const clean = JSON.parse(JSON.stringify(rest, (k, v) => v === undefined ? null : v));
+      await mods.setDoc(ref(table, id), { ...clean, _serverAt: mods.serverTimestamp() });
     },
     async putMeta(data) {
       await mods.setDoc(ref("meta", "settings"), data, { merge: true });
@@ -2024,6 +2050,7 @@ async function syncNow() {
   if (!FB.adapter) return { writes: 0 };
   if (pendingClaimUid) return { writes: 0, pendingClaim: true };
   if (FB.user?.uid && localOwner() && localOwner() !== FB.user.uid) return { writes: 0, wrongOwner: true };
+  if (FB.user?.uid) queue = queue.filter((q) => !q.ownerUid || q.ownerUid === FB.user.uid);
   if (FB.syncing) { syncAgain = true; return { writes: 0, queued: true }; }
   if (!navigator.onLine && !FB.adapter.allowOfflineTest) {
     FB.error = "";
@@ -2049,6 +2076,7 @@ async function syncNow() {
   try {
     // Bajar lo cambiado y fusionar por registro (gana el más reciente).
     const remoteDocs = await syncCall(adapter.changedSince(syncCursorMs));
+    if ((FB.syncGen || 0) !== syncGen || FB.adapter !== adapter) throw new Error("sync-user-changed");
     let changedLocal = false;
     let maxServerMs = syncCursorMs;
     for (const { table, data } of remoteDocs) {
@@ -2103,6 +2131,7 @@ async function syncNow() {
         continue;
       }
       const remote = await syncCall(adapter.get(op.table, op.id));
+      if ((FB.syncGen || 0) !== syncGen || FB.adapter !== adapter) throw new Error("sync-user-changed");
       if (remote && isNewerRecord(remote, row)) {
         // Sesión vieja: no sobrescribe. Adopta el registro más nuevo.
         tables[op.table][tables[op.table].indexOf(row)] = { ...remote };
@@ -2115,7 +2144,7 @@ async function syncNow() {
         queue = queue.filter((q) => q.opId !== op.opId);
         continue;
       }
-      await syncCall(adapter.put(op.table, op.id, JSON.parse(JSON.stringify({ ...row, _serverAt: adapter.serverTimestamp() }))));
+      await syncCall(adapter.put(op.table, op.id, { ...row, _serverAt: adapter.serverTimestamp() }));
       writes++;
       queue = queue.filter((q) => q.opId !== op.opId);
       } catch (opErr) {
@@ -2142,8 +2171,7 @@ async function syncNow() {
     purgeConfirmedTombstones();
     saveLocal();
     settleSyncWaiters("ok");
-    if (changedLocal) render();
-    else renderSyncStatus();
+    render(); // totales siempre recalculados tras sync/import/undo/wipe
     return { writes };
   } catch (e) {
     FB.error = "Error de sincronización";
@@ -2189,7 +2217,7 @@ function syncStatusHtml() {
       ? `${email}`
       : label === "Pendiente"
       ? `${email ? `${email} · ` : ""}${queue.length} cambio${queue.length === 1 ? "" : "s"} por subir${navigator.onLine ? "" : " · sin conexión"}.`
-      : `${FB.lastSync ? `${FB.lastSync} · ` : ""}${email}`;
+      : `${email}`;
   const retry = !label.startsWith("Sincronizado") && label !== "Sincronizando…"
     ? ` <button type="button" class="btn-soft" style="padding:.3rem .8rem;min-height:2.25rem" data-action="sync-now">Reintentar</button>`
     : "";
@@ -2246,11 +2274,17 @@ function cleanImportConcept(rawConcept) {
     .replace(/\b([A-Za-z]{2,})0([A-Za-z]{2,})\b/g, "$1o$2")
     .replace(/\b0([A-Za-z]{3,})\b/g, "O$1")
     .replace(/\b(supermercad0|colmado|farmaci a)\b/gi, (m) => m.replace(/0/g, "o").replace(/\s/g, ""))
+    .replace(/\b(?:pos|compra|pago)\s*\*\s*/gi, " ")
+    .replace(/\*+/g, " ")
+    .replace(/\b(?:do|rd|dom|rep\.?)\s*$/i, "")
     .replace(/[|•_]+/g, " ")
     .replace(/\s*[-–—:]\s*$/, "")
     .replace(/\s+/g, " ").trim();
   // Palabra repetida por solape OCR.
   concept = concept.replace(/\b(\w{3,})\s+\1\b/gi, "$1");
+  if (concept.replace(/[^A-Za-zÁÉÍÓÚÑáéíóúñ]/g,"").replace(/[^A-ZÁÉÍÓÚÑ]/g,"").length >= concept.replace(/[^A-Za-zÁÉÍÓÚÑáéíóúñ]/g,"").length * 0.8 && /[A-ZÁÉÍÓÚÑ]/.test(concept)) {
+    concept = concept.toLowerCase().replace(/(^|\s)([a-záéíóúñ])/g, (_, a, b) => a + b.toUpperCase());
+  }
   return { concept: concept.slice(0, 160), reference: refs[0] || "",
     note: refs.length ? `Ref. ${[...new Set(refs)].join(", ")}` : "" };
 }
@@ -4219,7 +4253,7 @@ function movementSign(m, data) {
         ? { text: `+${amt}`, cls: "green" }
         : { text: `−${amt}`, cls: "red" };
     }
-    case "cashback": return { text: `-${fmt(Math.abs(m.amountCents), m.currency)} deuda`, cls: "green" };
+    case "cashback": return acc?.kind === "credit" ? { text: `-${fmt(Math.abs(m.amountCents), m.currency)} deuda`, cls: "green" } : { text: `+${fmt(Math.abs(m.amountCents), m.currency)}`, cls: "green" };
     case "cashback_pending": return { text: `pend. ${amt}`, cls: "amber" };
     case "card_payment":
       return dst?.kind === "credit" && !m.accountId
@@ -4369,13 +4403,14 @@ function calderoHtml(data) {
       ${monthNavHtml()}
     </div>
     <div class="hero">
-      <p class="kicker">${icon("sparkle", 18)} Líquido disponible</p>
-      <p class="left ${s.liquidDopCents < 0 ? "neg" : ""}">${fmt(s.liquidDopCents)}</p>
+      <p class="kicker">${icon("sparkle", 18)} Te queda</p>
+      <p class="left ${s.leftCents < 0 ? "neg" : ""}">${fmt(s.leftCents)}</p>
+      <p class="small dim">Líquido disponible ${fmt(s.liquidDopCents)} − compromisos pendientes ${fmt(s.pendingCents)}</p>
       <div class="mini-grid">
         <button type="button" class="mini" data-action="goto" data-tab="plan"><p class="dim">Compromisos pendientes</p><p class="v">${fmt(s.pendingCents)}</p><p class="sub">${s.pendingCount} vencidos/este mes · ver</p></button>
-        <button type="button" class="mini" data-action="goto" data-tab="plan"><p class="dim">Ingresos esperados</p><p class="v">${fmt(month > currentMonth ? s.projectedIncomeCents : s.expectedIncomeCurrentCents)}</p><p class="sub">aparte · ver</p></button>
-        <div class="mini"><p class="dim">Proyección</p><p class="v">${fmt(s.leftCents + (month===currentMonth?s.expectedIncomeCurrentCents:0))}</p><p class="sub">líquido − compromisos + entra</p></div>
+        <button type="button" class="mini" data-action="goto" data-tab="plan"><p class="dim">Ingresos esperados</p><p class="v">${fmt(month > currentMonth ? s.projectedIncomeCents : s.expectedIncomeCurrentCents)}</p><p class="sub">aparte, no suma en Te queda · ver</p></button>
       </div>
+      <p class="small dim" style="margin-top:.4rem">Si entra todo lo esperado, te quedaría ${fmt(s.leftCents + (month > currentMonth ? s.projectedIncomeCents : s.expectedIncomeCurrentCents))}</p>
       <div class="flow-grid">
         <button type="button" class="flow in" data-action="goto" data-tab="movimientos" data-flow="in">
           <span class="lbl green">${icon("income", 20)} Entró</span><span class="amt green">${fmt(s.incomeCents)}</span>
@@ -4480,7 +4515,7 @@ function cofresHtml(data) {
              <p class="big-amt">${fmt(Math.max(0, a.availableCents), a.currency)}</p>
              ${creditLimitInfoHtml(a)}`
           : `<p class="big-amt" style="margin-top:.5rem">${fmt(a.balanceCents, a.currency)}</p>`}
-        ${a.kind === "blocked" ? `<p class="small" style="margin-top:.25rem">${a.blockedUntilDate ? (a.blockedUntilDate <= data.today ? `Fecha cumplida (${dateLabel(a.blockedUntilDate)}) · revisa si ya se liberó` : `Bloqueado hasta ${dateLabel(a.blockedUntilDate)}`) : "Bloqueado · sin fecha de liberación"}</p>` : ""}
+        ${a.kind === "blocked" ? `<p class="small" style="margin-top:.25rem">${a.blockedUntilDate ? (a.blockedUntilDate <= data.today ? `Fecha cumplida (${dateLabel(a.blockedUntilDate)}) · ¿ya se liberó?` : `Bloqueado hasta ${dateLabel(a.blockedUntilDate)}`) : "Bloqueado · sin fecha de liberación (opcional)"}</p>${a.blockedUntilDate && a.blockedUntilDate <= data.today ? `<button type="button" class="chip" data-action="unblock-account" data-id="${a.id}">Pasar a disponible</button>` : ""}` : ""}
         ${a.quotaDate && a.unitsMicro > 0 ? `<p class="small" style="opacity:.8;margin-top:.25rem">${a.unitsMicro / 1e6} cuotas · cuota ${dateLabel(a.quotaDate)}</p>` : ""}
         ${a.interestGrossEstimateCents > 0 ? `<p class="small" style="margin-top:.25rem">Interés/mes ${fmt(a.interestGrossEstimateCents, a.currency)} − DGII ${fmt(a.interestTaxEstimateCents, a.currency)} = <b>${fmt(a.interestNetEstimateCents, a.currency)}</b></p>` : ""}
         <button type="button" class="chip" style="margin-top:.75rem" data-action="movement-for-account" data-id="${a.id}">${icon("plus", 16)} Movimiento</button>
@@ -4527,7 +4562,7 @@ function libroHtml(data) {
           ${data.accounts.map((a) => `<option value="${a.id}" ${libFilter.account === String(a.id) ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
         </select></label>
     </div>
-    ${(libFilter.query || libFilter.type !== "all" || libFilter.account !== "all") ? `<p class="small" style="margin:.5rem 0">Filtro activo: ${esc([libFilter.type!=="all"?libFilter.type:"",libFilter.account!=="all"?"cuenta":"",libFilter.query?`“${libFilter.query}”`:""].filter(Boolean).join(" · "))} · ${movs.length} movimientos <button type="button" class="btn-soft" data-action="clear-lib-filter">Limpiar</button></p>` : ""}
+    ${(libFilter.query || libFilter.type !== "all" || libFilter.account !== "all") ? `<p class="small" style="margin:.5rem 0">Filtro activo: ${esc([libFilter.type!=="all"?({"flow-in":"Entró","flow-out":"Salió"}[libFilter.type]||TYPE_LABEL[libFilter.type]||libFilter.type):"",libFilter.account!=="all"?"cuenta":"",libFilter.query?`“${libFilter.query}”`:""].filter(Boolean).join(" · "))} · ${movs.length} movimientos <button type="button" class="btn-soft" data-action="clear-lib-filter">Limpiar</button></p>` : ""}
     ${movementListHtml(movs, data, libFilter.query || libFilter.type !== "all" || libFilter.account !== "all"
       ? "Sin resultados con ese filtro." : `Sin movimientos en ${monthNameOnly(month)}.`)}
   </section>`;
@@ -4709,7 +4744,7 @@ function tesoroHtml(data) {
             </div>
           </div>
           <p class="big-amt">${fmt(g.currentComputedCents)}</p>
-          <p class="small" style="opacity:.8">${g.targetCents > 0 ? `${pct.toFixed(1)}% de ${fmt(g.targetCents)} · ` : "Sin meta de monto · "}${g.monthlyCents > 0 ? `aporte ${fmt(g.monthlyCents)}/mes · ` : ""}${g.accountId != null ? `progreso según saldo de ${esc(data.accounts.find(a=>a.id===g.accountId)?.name || "la cuenta vinculada")}` : "progreso = aportes registrados"}</p>
+          <p class="small" style="opacity:.8">${g.targetCents > 0 ? `${pct.toFixed(1)}% de ${fmt(g.targetCents)} · ` : "Sin meta de monto · "}${g.monthlyCents > 0 ? `aporte ${fmt(g.monthlyCents)}/mes · ` : ""}${g.accountId != null ? `modo saldo vinculado: progreso = saldo de ${esc(data.accounts.find(a=>a.id===g.accountId)?.name || "la cuenta vinculada")} − base al vincular ${fmt(g.baseCents ?? 0)} (empieza en cero; aportar sube, gastar baja)` : "modo aportes: progreso = aportes registrados"}</p>
           ${g.targetCents > 0 ? `<div class="bar" style="background:rgba(255,255,255,.7)"><div style="width:${pct}%;background:var(--petrol)"></div></div>` : ""}
           <button type="button" class="chip" style="margin-top:.75rem" data-action="contribute-goal" data-id="${g.id}">${icon("plus", 16)} Aportar</button>
         </article>`;
@@ -4826,7 +4861,7 @@ function render() {
     ["movimientos", "Libro", "book"], ["plan", "Mapa", "map"], ["metas", "Tesoro", "treasure"],
   ];
   let body = "";
-  if (isEmpty && tab === "inicio") body = welcomeHtml();
+  if (isEmpty && tab === "inicio" && !FB.user && !savedSession?.uid && !localOwner()) body = welcomeHtml();
   else if (tab === "inicio") body = calderoHtml(data);
   else if (tab === "cuentas") body = cofresHtml(data);
   else if (tab === "movimientos") body = libroHtml(data);
@@ -4917,7 +4952,7 @@ function openMovementForm(preset = {}) {
       ${draft?.amount || draft?.concept ? `<p class="warn-box" style="display:flex;justify-content:space-between">Borrador recuperado.
         <button type="button" class="bold" style="border:0;background:transparent;color:var(--petrol);text-decoration:underline" data-action="discard-draft">Descartar</button></p>` : ""}
       ${field("Tipo", `<select class="input" name="type" aria-label="Tipo de movimiento" id="mov-type">
-        ${Object.entries(TYPE_LABEL).filter(([k]) => k !== "cashback_pending" || type === k).map(([k, v]) => `<option value="${k}" ${type === k ? "selected" : ""}>${v}</option>`).join("")}</select>`)}
+        ${Object.entries(TYPE_LABEL).map(([k, v]) => `<option value="${k}" ${type === k ? "selected" : ""}>${v}</option>`).join("")}</select>`)}
       <div class="cols2">
         <div id="mov-amount-wrap">${field("Monto (RD$)", `<input class="input" name="amount" aria-label="Monto" inputmode="decimal" placeholder="0.00" value="${esc(amountInit ? (draft?.amount ?? toInput(p.amountCents)) : "")}">`)}</div>
         <div id="mov-commission-wrap" class="${commissionApplies(type) || type === "reversal" ? "" : "hidden"}">
@@ -6057,6 +6092,11 @@ function bindHechizo() {
         refreshReversalPreviewRow(row, Number(h.accountId) || null);
       }
     }
+    // Cambiar cuenta rehace emparejamientos ya registrados contra esa cuenta.
+    if (h.preview && typeof buildImportPreview === "function") {
+      const fresh = buildImportPreview({ ...h.preview, rows: h.rows.map((r) => ({ ...r, matchMovementId: null, alreadyRegistered: false })) });
+      h.rows.forEach((row, i) => { const f = fresh.rows[i]; if (f) { row.matchMovementId = f.matchMovementId ?? null; row.alreadyRegistered = Boolean(f.alreadyRegistered); } });
+    }
     renderHechizo(view);
   });
   const historyChk = $("#hz-history");
@@ -6193,7 +6233,9 @@ function bindDynamic(data) {
       const text = await f.text();
       try {
         const parsed = JSON.parse(text);
-        if (parsed.app !== "mis-finanzas") throw new Error("bad");
+        if (parsed.app !== "mis-finanzas" || !parsed.tables) throw new Error("bad");
+        window.__pocimaBackupMeta = { exportedAt: parsed.exportedAt || "",
+          counts: Object.fromEntries(TABLES.map((n) => [n, Array.isArray(parsed.tables[n]) ? parsed.tables[n].length : 0])) };
       } catch {
         setNotice("Ese archivo no es un respaldo de esta app.", "err");
         render();
@@ -6202,7 +6244,7 @@ function bindDynamic(data) {
       const box = $("#backup-pending");
       if (box) {
         box.innerHTML = `<div class="warn-box" style="margin-top:.75rem">
-          <p><b>${esc(f.name)}</b>: <b>Reemplazar</b> borra lo actual y deja el respaldo. <b>Fusionar</b> añade/actualiza sin borrar lo demás. Podrás deshacer.</p>
+          <p><b>${esc(f.name)}</b>${window.__pocimaBackupMeta?.exportedAt ? ` · respaldo del ${esc(String(window.__pocimaBackupMeta.exportedAt).slice(0,10))}` : ""} · ${esc(Object.entries(window.__pocimaBackupMeta?.counts || {}).map(([k,v]) => `${v} ${{accounts:"cuentas",categories:"categorías",movements:"movimientos",recurrents:"recurrentes",goals:"metas",debts:"préstamos"}[k]||k}`).join(", "))}. <b>Reemplazar</b> borra lo actual y deja el respaldo. <b>Fusionar</b> añade/actualiza sin borrar lo demás: si es viejo, su pasado vuelve junto a lo actual. Podrás deshacer.</p>
           <div style="display:flex;gap:.5rem;margin-top:.5rem;flex-wrap:wrap">
             <button type="button" class="btn-gold" id="backup-replace">Reemplazar</button>
             <button type="button" class="btn-soft" id="backup-merge">Fusionar</button>
@@ -6227,6 +6269,13 @@ function bindDynamic(data) {
   const monthSelect = $("#month-select"), yearSelect = $("#year-select");
   const applyMonth = () => { if (monthSelect && yearSelect) { month = `${yearSelect.value}-${String(monthSelect.value).padStart(2,"0")}`; render(); } };
   monthSelect?.addEventListener("change", applyMonth); yearSelect?.addEventListener("change", applyMonth);
+  const accKind = $("#acc-kind");
+  if (accKind) accKind.addEventListener("change", () => {
+    $("#acc-blocked-wrap")?.classList.toggle("hidden", accKind.value !== "blocked");
+    $("#acc-credit-wrap")?.classList.toggle("hidden", accKind.value !== "credit");
+    $("#acc-fund-wrap")?.classList.toggle("hidden", accKind.value !== "investment");
+    $("#acc-balance-wrap")?.classList.toggle("hidden", accKind.value === "credit");
+  });
   const libMonth = $("#lib-month");
   if (libMonth) libMonth.addEventListener("change", () => { if (libMonth.value) { month = libMonth.value; render(); } });
   const libQuery = $("#lib-query");
@@ -6308,6 +6357,7 @@ document.addEventListener("click", async (e) => {
         try { for (const k of Object.keys(localStorage)) if (k.startsWith("pocima-borrador")) localStorage.removeItem(k); } catch { /* nada */ }
         openMovementForm({ type: movementPreset.type || "expense" });
         break;
+      case "unblock-account": { const a=tables.accounts.find(x=>x.id===Number(btn.dataset.id)&&!x._del); if(a){snapshotForUndo();a.kind="savings";a.blockedUntilDate="";markChanged("accounts",a);announceChange({count:1,unit:"cambio",done:"Cuenta disponible.",undo:true,doneKey:"cuenta"});render();} break; }
       case "new-account": openAccountForm(null); break;
       case "edit-account": openAccountForm(data.accounts.find((a) => a.id === Number(btn.dataset.id))); break;
       case "new-category": openCategoryForm(null); break;
@@ -6522,4 +6572,4 @@ if ("serviceWorker" in navigator && window.isSecureContext) {
   navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => { /* sin SW la app sigue igual */ });
 }
 void initFirebase();
-void refreshAfi().then((r) => { if (r.updated) render(); });
+void refreshAfi().then((r) => { if (r.updated) { announceChange({ count: 1, unit: "cambio", done: "AFI actualizado.", undo: true, doneKey: "afi" }); render(); } });
