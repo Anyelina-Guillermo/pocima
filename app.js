@@ -999,7 +999,11 @@ function deriveState(monthStr) {
   });
   const goals = data.goals.map((g) => {
     let current = g.currentCents;
-    if (g.accountId != null) current = Math.max(0,(balances.get(g.accountId) ?? g.currentCents) - (g.baseCents ?? balances.get(g.accountId) ?? 0));
+    const linkedBalanceCents = g.accountId != null ? (balances.get(g.accountId) ?? null) : null;
+    // baseCents ausente (metas viejas/importadas): el saldo que ya tiene la
+    // cuenta ES el progreso. Antes se restaba el propio saldo y daba RD$0.
+    const baseCents = g.accountId != null ? (g.baseCents ?? 0) : (g.baseCents ?? null);
+    if (g.accountId != null) current = Math.max(0, (linkedBalanceCents ?? g.currentCents ?? 0) - baseCents);
     else {
       for (const m of data.movements) {
         if (m.affectsBalance && m.date <= today && m.goalId === g.id && (m.type === "transfer" || m.type === "income")) current += m.amountCents;
@@ -1007,7 +1011,8 @@ function deriveState(monthStr) {
             ["transfer", "income"].includes(m.originalType || "")) current -= reversalPrincipalCents(m);
       }
     }
-    return { ...g, currentCents: g.accountId != null ? current : g.currentCents, currentComputedCents: current };
+    return { ...g, baseCents, linkedBalanceCents,
+      currentCents: g.accountId != null ? current : g.currentCents, currentComputedCents: current };
   });
   const liquidDopCents = accounts.filter((a) => a.currency === "DOP" && ["cash", "savings", "checking"].includes(a.kind))
     .reduce((s, a) => s + a.balanceCents, 0);
@@ -1616,14 +1621,27 @@ function saveDebt(args) {
 
 function saveGoal(args) {
   snapshotForUndo();
-  const { id, ...values } = args;
-  if (values.accountId != null && values.baseCents == null) {
-    const old=id?tables.goals.find(g=>g.id===id):null;
-    if (!old || old.accountId!==values.accountId) { const acc=visible("accounts").find(a=>a.id===values.accountId); values.baseCents=acc?accountBalance(acc,visible("movements")):0; }
-    else values.baseCents=old.baseCents ?? 0;
+  const { id, countExisting, ...values } = args;
+  const old = id ? tables.goals.find((g) => g.id === id && !g._del) : null;
+  if (values.accountId != null) {
+    const acc = visible("accounts").find((a) => a.id === values.accountId);
+    const balance = acc ? accountBalance(acc, visible("movements")) : 0;
+    if (countExisting === true) values.baseCents = 0; // el saldo actual cuenta
+    else if (countExisting === false) {
+      // Solo contar desde hoy: conserva la base si ya contaba desde antes.
+      values.baseCents = (old && old.accountId === values.accountId && (old.baseCents ?? 0) > 0)
+        ? old.baseCents : balance;
+    } else if (values.baseCents == null) {
+      values.baseCents = (old && old.accountId === values.accountId) ? (old.baseCents ?? 0) : 0;
+    }
+    values.currentCents = Math.max(0, balance - values.baseCents);
+  } else if (old && old.accountId != null) {
+    // Desvincular conserva lo acumulado como punto de partida de aportes.
+    const acc = visible("accounts").find((a) => a.id === old.accountId);
+    const balance = acc ? accountBalance(acc, visible("movements")) : (old.currentCents ?? 0);
+    if (values.currentCents == null) values.currentCents = Math.max(0, balance - (old.baseCents ?? 0));
+    values.baseCents = null;
   }
-  // Con cuenta vinculada el progreso sale del saldo; la base guardada no
-  // se sobrescribe con ese saldo (evita doble conteo al desvincular/editar).
   if (id) {
     const row = tables.goals.find((g) => g.id === id && !g._del);
     if (!row) throw new Error("Esa meta ya no existe.");
@@ -4709,7 +4727,7 @@ function mapaHtml(data) {
           </button>
         </div>`;
       }).join("")}
-    </div></details>
+    </div>${data.debts.length ? "</details>" : ""}
   </section>`;
 }
 
@@ -4727,10 +4745,17 @@ function tesoroHtml(data) {
         <button type="button" class="btn-gold" data-action="new-goal">${icon("target", 18)} Meta</button>
       </div></div>
     ${data.goals.length > 3 ? `<details ${foldAttrs("tesoro-metas")}><summary class="section-head fold-head"><h3>${icon("target", 20)} Metas · ${data.goals.length}</h3><span class="fold-arrow">▾</span></summary>` : ""}
-    ${data.goals.length === 0 ? `<p class="empty">Sin metas todavía · crea una con Meta.</p>` : ""}
+    ${data.goals.length === 0 ? `<p class="empty">Sin metas.</p>` : ""}
     <div class="cards" style="margin-top:0">
       ${data.goals.map((g) => {
         const pct = g.targetCents > 0 ? Math.min(100, (g.currentComputedCents / g.targetCents) * 100) : 0;
+        const linkedAcc = g.accountId != null ? data.accounts.find((a) => a.id === g.accountId) : null;
+        const missing = g.targetCents > 0 ? Math.max(0, g.targetCents - g.currentComputedCents) : 0;
+        const goalLine = [
+          linkedAcc ? `Saldo en ${esc(linkedAcc.name)}: <b>${fmt(g.linkedBalanceCents ?? 0, linkedAcc.currency)}</b>${(g.baseCents ?? 0) > 0 ? ` · cuenta desde ${fmt(g.baseCents, linkedAcc.currency)}` : ""}` : "",
+          g.targetCents > 0 ? (missing > 0 ? `${pct.toFixed(1)}% de ${fmt(g.targetCents)} · faltan ${fmt(missing)}` : `✓ Meta completa · ${fmt(g.targetCents)}`) : "",
+          g.monthlyCents > 0 ? `${fmt(g.monthlyCents)}/mes` : "",
+        ].filter(Boolean).join(" · ");
         return `<article class="card" style="background:${esc(g.color || "#f6c6d8")}">
           <div style="display:flex;align-items:flex-start;justify-content:space-between">
             <h3 style="font-weight:800">${icon(goalIcon(g), 22)} ${esc(g.name)}</h3>
@@ -4740,13 +4765,14 @@ function tesoroHtml(data) {
             </div>
           </div>
           <p class="big-amt">${fmt(g.currentComputedCents)}</p>
-          <p class="small" style="opacity:.8">${g.targetCents > 0 ? `${pct.toFixed(1)}% de ${fmt(g.targetCents)} · ` : "Sin meta de monto · "}${g.monthlyCents > 0 ? `aporte ${fmt(g.monthlyCents)}/mes · ` : ""}${g.accountId != null ? `modo saldo vinculado: progreso = saldo de ${esc(data.accounts.find(a=>a.id===g.accountId)?.name || "la cuenta vinculada")} − base al vincular ${fmt(g.baseCents ?? 0)} (empieza en cero; aportar sube, gastar baja)` : "modo aportes: progreso = aportes registrados"}</p>
+          ${goalLine ? `<p class="small" style="opacity:.85">${goalLine}</p>` : ""}
+          ${g.note ? `<p class="small" style="opacity:.75">${esc(g.note)}</p>` : ""}
           ${g.targetCents > 0 ? `<div class="bar" style="background:rgba(255,255,255,.7)"><div style="width:${pct}%;background:var(--petrol)"></div></div>` : ""}
           <button type="button" class="chip" style="margin-top:.75rem" data-action="contribute-goal" data-id="${g.id}">${icon("plus", 16)} Aportar</button>
         </article>`;
       }).join("")}
     </div>${data.goals.length > 3 ? "</details>" : ""}
-    <h3 class="section-head" style="justify-content:flex-start">${icon("card", 20)} Tarjeta</h3>
+    ${data.accounts.some((a) => a.kind === "credit") ? `<h3 class="section-head" style="justify-content:flex-start">${icon("card", 20)} Tarjeta</h3>` : ""}
     <div class="grid-gap">
       ${data.accounts.filter((a) => a.kind === "credit").map((a) => {
         const pending = data.movements.filter((m) => m.accountId === a.id && m.type === "cashback_pending");
@@ -4757,7 +4783,7 @@ function tesoroHtml(data) {
           <p class="small bold dim" style="margin-top:.25rem">Disponible</p>
           <p class="big-amt" style="color:var(--petrol)">${fmt(Math.max(0, a.availableCents), a.currency)}</p>
           ${creditLimitInfoHtml(a)}
-          ${pending.length ? `<div class="grid-gap" style="margin-top:.75rem"><p class="small bold">Cashback pendiente</p>
+          ${pending.length ? `<div class="grid-gap" style="margin-top:.75rem"><p class="small bold">Cashback pendiente · ${fmt(pending.reduce((s, m) => s + m.amountCents, 0), a.currency)}</p>
             ${[...byWeek.entries()].map(([week, list]) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;background:rgba(255,255,255,.8);border-radius:1rem;padding:.5rem .75rem" class="small">
               <span>${esc(week)}${list.some(m=>daysBetween(m.date,data.today)>14) ? " · revisar, es viejo" : ""} · <b>${fmt(list.reduce((s, m) => s + m.amountCents, 0), a.currency)}</b></span>
               <button type="button" class="btn-gold" style="padding:.4rem .8rem;min-height:2.25rem" data-action="apply-cashback" data-ids="${list.map((m) => m.id).join(",")}" aria-label="Marcar cashback acreditado ${esc(week)}">Ya se acreditó</button>
@@ -4766,9 +4792,8 @@ function tesoroHtml(data) {
         </article>`;
       }).join("")}
     </div>
-    <details ${foldAttrs("tesoro-prestamos")}><summary class="section-head fold-head" style="justify-content:flex-start"><h3>${icon("loan", 20)} Préstamos</h3><span class="fold-arrow">▾</span></summary>
-    ${data.debts.length ? `<p class="small bold">Deuda activa: ${fmt(data.summary.activeDebtCents)}</p>` : ""}
-    ${data.debts.length === 0 ? `<p class="empty">Sin préstamos.</p>` : ""}
+    ${data.debts.length ? `<details ${foldAttrs("tesoro-prestamos")}><summary class="section-head fold-head" style="justify-content:flex-start"><h3>${icon("loan", 20)} Préstamos</h3><span class="fold-arrow">▾</span></summary>
+    ${data.summary.activeDebtCents > 0 ? `<p class="small bold">Deuda activa: ${fmt(data.summary.activeDebtCents)}</p>` : ""}` : ""}
     <div class="grid-gap">
       ${[...data.debts].sort((a,b)=>(a.status==="settled")-(b.status==="settled")).map((d) => {
         const settled = d.status === "settled";
@@ -4783,9 +4808,11 @@ function tesoroHtml(data) {
             ${deleteBtnHtml("debts", d.id, `Eliminar ${d.name}`)}
           </div>
         </div>
-        ${settled ? "" : `<button type="button" class="btn-gold btn-block" style="margin-top:.5rem" data-action="pay-debt" data-id="${d.id}">Registrar pago</button>`}
-        ${settled ? "" : `<button type="button" class="btn-soft btn-block" style="margin-top:.5rem" data-action="pay-debt-historical" data-id="${d.id}">Abono histórico ya pagado</button>`}
-        <button type="button" class="btn-soft btn-block" style="margin-top:.5rem" data-action="receive-debt" data-id="${d.id}">Recibir / aumentar</button>
+        <div style="display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.5rem">
+          ${settled ? "" : `<button type="button" class="chip" data-action="pay-debt" data-id="${d.id}">Pagar</button>
+          <button type="button" class="chip" data-action="pay-debt-historical" data-id="${d.id}">Abono histórico</button>`}
+          <button type="button" class="chip" data-action="receive-debt" data-id="${d.id}">Recibir</button>
+        </div>
       </div>`;}).join("")}
     </div></details>
   </section>`;
@@ -5674,11 +5701,12 @@ function openGoalForm(goal) {
       ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la meta" maxlength="60" placeholder="Ej. Viaje" value="${esc(g?.name ?? "")}">`)}
       <div class="cols2">
         ${field("Meta total", `<input class="input" name="target" aria-label="Meta total" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.targetCents) : ""}">`)}
-        ${field("Ya acumulado antes de aportes en la app", `<input class="input" name="current" aria-label="Ya acumulado" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.currentCents) : ""}">`)}
+        ${field("Ya acumulado", `<input class="input" name="current" aria-label="Ya acumulado" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.currentCents) : ""}">`)}
       </div>
       ${field("Aporte mensual", `<input class="input" name="monthly" aria-label="Aporte mensual" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.monthlyCents) : ""}">`)}
       ${field("Cuenta vinculada", `<select class="input" name="accountId" aria-label="Cuenta vinculada">
-        <option value="">Ninguna</option>${accountOptions(data, g?.accountId, false)}</select>`)}
+        <option value="">Ninguna</option>${accountOptions(data, g?.accountId)}</select>`)}
+      <label class="check"><input type="checkbox" name="countExisting" ${!g || g.accountId == null || (g.baseCents ?? 0) <= 0 ? "checked" : ""}> <span>Contar el saldo que ya tiene la cuenta</span></label>
       ${field("Nota", `<input class="input" name="note" aria-label="Nota de la meta" maxlength="200" placeholder="Opcional" value="${esc(g?.note ?? "")}">`)}
       <p id="goal-error" role="alert" class="small bold red hidden"></p>
       <button type="submit" class="btn-gold">Guardar</button>
@@ -5696,6 +5724,7 @@ function openGoalForm(goal) {
       id: g?.id, name: String(fd.get("name")).trim(), targetCents: toCents(fd.get("target")),
       currentCents: toCents(fd.get("current")), monthlyCents: toCents(fd.get("monthly")),
       accountId: fd.get("accountId") ? Number(fd.get("accountId")) : null,
+      countExisting: fd.get("accountId") ? !!fd.get("countExisting") : undefined,
       note: String(fd.get("note") || "").trim(), color: g?.color ?? "#f6c6d8",
     });
     sheetHtml = "";
