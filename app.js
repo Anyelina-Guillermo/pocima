@@ -4407,8 +4407,6 @@ function calderoHtml(data) {
       <p class="kicker">${icon("sparkle", 18)} Te queda</p>
       <p class="left ${s.leftCents < 0 ? "neg" : ""}">${fmt(s.leftCents)}</p>
       <p class="small dim">Líquido disponible ${fmt(s.liquidDopCents)} − compromisos pendientes ${fmt(s.pendingCents)}</p>
-      <p class="small dim" style="margin-top:.3rem;line-height:1.45"><button type="button" data-action="goto" data-tab="plan" style="min-height:0;padding:0">Compromisos pendientes <b>${fmt(s.pendingCents)}</b> · ${s.pendingCount} vencidos/este mes · ver</button><br><button type="button" data-action="goto" data-tab="plan" style="min-height:0;padding:0">Ingresos esperados <b>${fmt(month > currentMonth ? s.projectedIncomeCents : s.expectedIncomeCurrentCents)}</b> · aparte · ver</button></p>
-      <p class="small dim" style="margin-top:.3rem">Si entra todo lo esperado, te quedaría ${fmt(s.leftCents + (month > currentMonth ? s.projectedIncomeCents : s.expectedIncomeCurrentCents))}</p>
       <div class="flow-grid">
         <button type="button" class="flow in" data-action="goto" data-tab="movimientos" data-flow="in">
           <span class="lbl green">${icon("income", 20)} Entró</span><span class="amt green">${fmt(s.incomeCents)}</span>
