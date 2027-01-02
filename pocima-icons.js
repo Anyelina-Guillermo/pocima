@@ -71,7 +71,12 @@
     "luz": "<path d=\"M13 2.8 5 13.5h5L9.2 21.2 19 10h-5.4Z\" fill=\"#f7c948\" />",
     "exportar": "<path d=\"M12 3.5v10M7.8 9.6 12 13.8l4.2-4.2\" stroke=\"#2fae7d\" stroke-width=\"2.1\" /><path d=\"M4 16.5v2A2.5 2.5 0 0 0 6.5 21h11A2.5 2.5 0 0 0 20 18.5v-2\" fill=\"#fff6e8\" /><path d=\"M4 16.5h4l1.6 2h4.8l1.6-2h4\" />",
     "importar": "<path d=\"M12 13.5v-10M7.8 7.6 12 3.4l4.2 4.2\" stroke=\"#e58bb1\" stroke-width=\"2.1\" /><path d=\"M4 16.5v2A2.5 2.5 0 0 0 6.5 21h11A2.5 2.5 0 0 0 20 18.5v-2\" fill=\"#fff6e8\" /><path d=\"M4 16.5h4l1.6 2h4.8l1.6-2h4\" />",
-    "deshacer": "<path d=\"M8.5 6 4.5 10l4 4\" stroke=\"#2fae7d\" stroke-width=\"2.2\" /><path d=\"M4.5 10H15a5 5 0 0 1 0 10h-3\" stroke-width=\"2\" />"
+    "deshacer": "<path d=\"M8.5 6 4.5 10l4 4\" stroke=\"#2fae7d\" stroke-width=\"2.2\" /><path d=\"M4.5 10H15a5 5 0 0 1 0 10h-3\" stroke-width=\"2\" />",
+    "internet": "<rect x=\"3\" y=\"13\" width=\"18\" height=\"7\" rx=\"2\" fill=\"#a8dadc\" /><path d=\"M6 13V9M18 13V9\" stroke-width=\"2\" /><path d=\"M8.5 5.2a4.6 4.6 0 0 1 7 0M10.2 7.2a2.4 2.4 0 0 1 3.6 0\" stroke=\"#2fae7d\" /><circle cx=\"12\" cy=\"16.5\" r=\".9\" fill=\"#4a2436\" stroke=\"none\" />",
+    "celular": "<rect x=\"8\" y=\"3\" width=\"8\" height=\"18\" rx=\"2\" fill=\"#f6c6d8\" /><path d=\"M10.8 18.4h2.4\" stroke-width=\"2\" /><circle cx=\"12\" cy=\"11\" r=\"1.4\" fill=\"#fff6e8\" />",
+    "mascotas": "<ellipse cx=\"12\" cy=\"15.5\" rx=\"4\" ry=\"3.2\" fill=\"#ffd6a5\" /><circle cx=\"6.5\" cy=\"11\" r=\"1.7\" fill=\"#f6c6d8\" /><circle cx=\"10\" cy=\"8.5\" r=\"1.7\" fill=\"#f6c6d8\" /><circle cx=\"14\" cy=\"8.5\" r=\"1.7\" fill=\"#f6c6d8\" /><circle cx=\"17.5\" cy=\"11\" r=\"1.7\" fill=\"#f6c6d8\" />",
+    "bono": "<rect x=\"4\" y=\"9\" width=\"16\" height=\"11\" rx=\"2\" fill=\"#8fe3bb\" /><path d=\"M12 9v11M4 13h16\" stroke-width=\"2\" /><circle cx=\"12\" cy=\"6\" r=\"2.4\" fill=\"#f7c948\" /><path d=\"M12 4.8v2.4\" stroke-width=\"1.4\" />",
+    "gasolina": "<path d=\"M6 21V6a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v15\" fill=\"#f7c948\" /><rect x=\"8.5\" y=\"7\" width=\"5\" height=\"4\" fill=\"#fff6e8\" /><path d=\"M16 10l3 2v6a2 2 0 0 0 4 0V9l-3-3\" fill=\"none\" stroke-width=\"2\" /><path d=\"M4 21h14\" stroke-width=\"2\" />",
   };
   var LABELS = {
     "caldero": "Caldero (inicio)",
@@ -117,7 +122,7 @@
     "comida": "Categoría comida (cubiertos)",
     "chucheria": "Categoría chuchería/dulce (caramelo)",
     "colegio": "Categoría colegio/estudio (escuela)",
-    "internet-cel": "Categoría internet/celular (teléfono con wifi)",
+    "internet-cel": "Categoría internet y cel (teléfono con wifi)", "internet": "Categoría internet (router wifi)", "celular": "Categoría celular (teléfono)", "mascotas": "Categoría mascotas (huella)", "bono": "Categoría bono (regalo con moneda)", "gasolina": "Categoría gasolina (surtidor)",
     "salud": "Categoría salud (corazón con pulso)",
     "familia": "Categoría familia (personas con corazón)",
     "compras": "Categoría compras/Temu/personal (bolsa)",
@@ -160,14 +165,19 @@
     if (/comida|mercado|colmado|super|almuerzo|cena|desayuno/.test(n)) return "comida";
     if (/chucheria|dulce|antojo|snack/.test(n)) return "chucheria";
     if (/colegio|escuela|estudio|universidad|libro|curso/.test(n)) return "colegio";
-    if (/internet|cel|telefono|claro|wifi|datos/.test(n)) return "internet-cel";
+    if (/internet y cel|internet\/cel|internet y celular/.test(n)) return "internet-cel";
+    if (/mascota|perro|gato|veterinari|pet/.test(n)) return "mascotas";
+    if (/bono|bonificacion|gratificacion|extra salarial/.test(n)) return "bono";
+    if (/gasolina|combustible|diesel|gasoil/.test(n)) return "gasolina";
+    if (/internet|wifi|router|fibra|banda ancha/.test(n)) return "internet";
+    if (/celular|cel\b|telefono|movil|claro|altice|datos moviles|recarga/.test(n)) return "celular";
     if (/salud|medic|farmacia|doctor/.test(n)) return "salud";
     if (/familia|hijo|mama|papa|casa de/.test(n)) return "familia";
     if (/temu|compra|tienda|personal/.test(n)) return "compras";
     if (/ocio|viaje|vacacion|salida|paseo/.test(n)) return "ocio-viajes";
     if (/belleza|pelo|una|maquillaje|salon/.test(n)) return "belleza";
-    if (/transporte|pasaje|gasolina|carro|motor|uber/.test(n)) return "transporte";
-    if (/salario|sueldo|trabajo|nomina/.test(n)) return "salario";
+    if (/transporte|pasaje|carro|motor|uber|taxi|peaje/.test(n)) return "transporte";
+    if (/salario|sueldo|trabajo|nomina|quincena|pago laboral/.test(n)) return "salario";
     if (/regalo/.test(n)) return "regalos";
     if (/hogar|alquiler|renta|vivienda/.test(n)) return "hogar";
     if (/ropa|zapato|vestido/.test(n)) return "ropa";
@@ -175,7 +185,7 @@
     if (/luz|electric/.test(n)) return "luz";
     if (/cashback|recompensa/.test(n)) return "cashback";
     if (/interes|ganancia/.test(n)) return "interes";
-    if (/comision|cargo|extra|impuesto/.test(n)) return "comision";
+    if (/comision|comisiones|cargo|cargos extras|impuesto|dgii|ley 30/.test(n)) return "interes";
     return kind === "income" ? "ingreso" : "categoria";
   }
   // Mismas reglas que AccountIcon en Muse (nombre manda sobre tipo).
@@ -206,7 +216,7 @@
     }
   }
   var api = {
-    palette: PALETTE, labels: LABELS, tabs: TABS, inner: INNER,
+    palette: PALETTE, labels: LABELS, tabs: TABS, inner: INNER, iconNames: Object.keys(INNER),
     icon: icon,
     categoryIconName: categoryIconName,
     accountIconName: accountIconName,

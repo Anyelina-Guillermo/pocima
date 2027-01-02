@@ -96,8 +96,11 @@ function accountIcon(a) {
   return window.PocimaIcons.accountIconName(a.kind, a.name, a.currency);
 }
 function categoryIcon(c) {
+  if (c?.iconManual && c?.icon && window.PocimaIcons.inner[c.icon]) return c.icon;
   return window.PocimaIcons.categoryIconName(c?.name, c?.kind);
 }
+const CATEGORY_COLORS = ["#8fe3bb","#f6c6d8","#f7c948","#a8dadc","#cdb4f6","#95d5b2","#ffd6a5","#e2e2e2"];
+function categoryAutoColor(name,kind){const n=norm(name);if(/internet/.test(n)&&!/cel/.test(n))return"#a8dadc";if(/celular|cel\b|telefono/.test(n))return"#f6c6d8";if(/comision/.test(n))return"#ffe5a3";if(/mascota/.test(n))return"#ffd6a5";if(/bono/.test(n))return"#8fe3bb";if(/gasolina/.test(n))return"#f7c948";return kind==="income"?"#8fe3bb":"#95d5b2";}
 function goalIcon(g) {
   return "meta";
 }
@@ -165,6 +168,16 @@ function cleanupOrphanMovements() {
       r._del = 1; r.deletedAt = new Date().toISOString(); markChanged("recurrents", r); changed++;
     }
   }
+  const liveCats=new Set(tables.categories.filter(x=>!x._del).map(x=>x.id));
+  const liveDebts=new Set(tables.debts.filter(x=>!x._del).map(x=>x.id));
+  const liveGoals=new Set(tables.goals.filter(x=>!x._del).map(x=>x.id));
+  for(const table of ["movements","recurrents"]) for(const r of tables[table]){ if(r._del)continue; let dirty=false;
+    if(r.categoryId!=null&&!liveCats.has(r.categoryId)){r.categoryId=null;dirty=true;}
+    if(r.debtId!=null&&!liveDebts.has(r.debtId)){r.debtId=null;dirty=true;}
+    if(r.goalId!=null&&!liveGoals.has(r.goalId)){r.goalId=null;dirty=true;}
+    if(dirty){markChanged(table,r);changed++;}
+  }
+  for(const g of tables.goals) if(!g._del&&g.accountId!=null&&!live.has(g.accountId)){g.accountId=null;markChanged("goals",g);changed++;}
   return changed;
 }
 /* Migra devoluciones/reversos viejos mal clasificados (ej. "Purchase
@@ -358,7 +371,7 @@ function enqueue(table, id, clientRef, extra = {}) {
   queue.push({
     opId: `${table}:${id}:${version}`, table, id, version,
     updatedAt: row?._u ?? nowMs(), clientRef: clientRef || "",
-    queuedAt: new Date().toISOString(), attempts: 0, ...extra,
+    queuedAt: new Date().toISOString(), attempts: 0, state: "pending", lastError: "", ...extra,
   });
 }
 function markChanged(table, row) {
@@ -892,7 +905,7 @@ function deriveState(monthStr) {
   });
   let incomeCents = 0, expenseCents = 0;
   for (const m of data.movements) {
-    if (!m.date.startsWith(monthStr) || !m.affectsBalance || m.currency !== "DOP") continue;
+    if (!m.date.startsWith(monthStr) || m.date > today || !m.affectsBalance || m.currency !== "DOP") continue;
     if (m.type === "income" || m.type === "interest") incomeCents += m.amountCents;
     if (m.type === "expense" || m.type === "fee" || isThirdPartyTransfer(m)) expenseCents += m.amountCents;
     if (m.type === "refund") expenseCents -= m.amountCents; // compensa el gasto, no es Entró
@@ -977,7 +990,7 @@ function deriveState(monthStr) {
   });
   const goals = data.goals.map((g) => {
     let current = g.currentCents;
-    if (g.accountId != null) current = balances.get(g.accountId) ?? g.currentCents;
+    if (g.accountId != null) current = Math.max(0,(balances.get(g.accountId) ?? g.currentCents) - (g.baseCents ?? balances.get(g.accountId) ?? 0));
     else {
       for (const m of data.movements) {
         if (m.affectsBalance && m.date <= today && m.goalId === g.id && (m.type === "transfer" || m.type === "income")) current += m.amountCents;
@@ -1128,7 +1141,7 @@ function assertOriginCovers(type, amountCents, commissionCents, src, replacing) 
   }
 }
 
-function saveMovement(args) {
+function saveMovementInner(args) {
   const values = { ...args };
   values.type = normalizeType(values.type);
   if (!isValidDate(values.date)) throw new Error("Pon una fecha válida.");
@@ -1287,6 +1300,16 @@ function saveMovement(args) {
   return row.id;
 }
 
+function saveMovement(args){
+  const before=args.categoryId?visible("movements").filter(m=>m.categoryId===args.categoryId&&m.affectsBalance&&m.date.startsWith(todayDO().slice(0,7))).reduce((sum,m)=>sum+(m.type==="refund"?-m.amountCents:m.amountCents+(m.commissionCents||0)),0):0;
+  const id=saveMovementInner(args);
+  const cat=args.categoryId?visible("categories").find(c=>c.id===args.categoryId):null;
+  if(cat?.budgetCents>0 && ["expense","fee"].includes(normalizeType(args.type))){
+    const after=visible("movements").filter(m=>m.categoryId===cat.id&&m.affectsBalance&&m.date.startsWith(todayDO().slice(0,7))).reduce((sum,m)=>sum+(m.type==="refund"?-m.amountCents:m.amountCents+(m.commissionCents||0)),0);
+    if(before<=cat.budgetCents&&after>cat.budgetCents) setTimeout(()=>setNotice(`Te pasaste en ${cat.name} por ${fmt(after-cat.budgetCents)}.`,"warn"),3500);
+  }
+  return id;
+}
 function deleteRow(table, id) {
   const row = tables[table].find((r) => r.id === id && !r._del);
   if (!row) throw new Error("Eso ya no existe.");
@@ -1445,28 +1468,29 @@ function saveAccount(args) {
 }
 
 function saveCategory(args) {
-  snapshotForUndo();
-  const { id, ...rest } = args;
+  const { id, confirmTypeChange, ...rest } = args;
   const values = { ...rest, budgetCents: rest.kind === "income" ? 0 : rest.budgetCents };
+  if (!values.iconManual) { values.icon = window.PocimaIcons.categoryIconName(values.name, values.kind); if (!values.colorManual) values.color = categoryAutoColor(values.name, values.kind); }
+  const same = visible("categories").find((c) => c.id !== id && norm(c.name) === norm(values.name) && c.kind === values.kind);
+  if (same) { const e=new Error(`Ya existe “${same.name}” (${values.kind==="income"?"Ingreso":"Gasto"}). Ábrela para editarla.`); e.existingCategoryId=same.id; throw e; }
   if (id) {
     const row = tables.categories.find((c) => c.id === id && !c._del);
     if (!row) throw new Error("Esa categoría ya no existe.");
-    Object.assign(row, values);
-    markChanged("categories", row);
-    dedupeCategories();
-    return id;
+    const linked = visible("movements").filter(m=>m.categoryId===id).length + visible("recurrents").filter(r=>r.categoryId===id).length;
+    if (row.kind !== values.kind && linked && !confirmTypeChange) throw new Error(`Cambiar el tipo afecta ${linked} movimiento(s)/recurrente(s) asociados. Confirma para migrarlos con la categoría o cancela.`);
+    snapshotForUndo(); Object.assign(row, values); markChanged("categories", row); dedupeCategories(); return id;
   }
-  const same = visible("categories").find((c) => norm(c.name) === norm(values.name) && c.kind === values.kind);
-  if (same) {
-    same.budgetCents = Math.max(same.budgetCents || 0, values.budgetCents || 0);
-    if (values.color) same.color = values.color;
-    markChanged("categories", same);
-    dedupeCategories(); return same.id;
-  }
+  snapshotForUndo();
   const row = { id: nextId("categories"), ...values, sort: 99, _del: 0 };
-  tables.categories.push(row);
-  markChanged("categories", row);
-  dedupeCategories(); return row.id;
+  tables.categories.push(row); markChanged("categories", row); dedupeCategories(); return row.id;
+}
+function splitInternetCelCategory(id){
+  const src=tables.categories.find(c=>c.id===id&&!c._del); if(!src) throw new Error("Esa categoría ya no existe.");
+  snapshotForUndo();
+  const mk=(name)=>{let c=visible("categories").find(x=>norm(x.name)===norm(name)&&x.kind===src.kind); if(!c){c={id:nextId("categories"),name,kind:src.kind,budgetCents:0,color:categoryAutoColor(name,src.kind),icon:window.PocimaIcons.categoryIconName(name,src.kind),iconManual:0,colorManual:0,sort:99,_del:0};tables.categories.push(c);markChanged("categories",c);} return c;};
+  const internet=mk("Internet"), celular=mk("Celular"); let moved=0;
+  for(const table of ["movements","recurrents"]) for(const r of tables[table]){ if(r._del||r.categoryId!==id)continue; const text=norm(`${r.concept||r.name||""} ${r.note||""}`); r.categoryId=/celular|telefono|movil|recarga|claro|altice/.test(text)&&!/internet|wifi|fibra/.test(text)?celular.id:internet.id; markChanged(table,r); moved++; }
+  src._del=1;src.deletedAt=new Date().toISOString();markChanged("categories",src); return {internetId:internet.id,celularId:celular.id,moved};
 }
 
 function saveRecurrent(args) {
@@ -1585,6 +1609,11 @@ function saveDebt(args) {
 function saveGoal(args) {
   snapshotForUndo();
   const { id, ...values } = args;
+  if (values.accountId != null && values.baseCents == null) {
+    const old=id?tables.goals.find(g=>g.id===id):null;
+    if (!old || old.accountId!==values.accountId) { const acc=visible("accounts").find(a=>a.id===values.accountId); values.baseCents=acc?accountBalance(acc,visible("movements")):0; }
+    else values.baseCents=old.baseCents ?? 0;
+  }
   // Con cuenta vinculada el progreso sale del saldo; la base guardada no
   // se sobrescribe con ese saldo (evita doble conteo al desvincular/editar).
   if (id) {
@@ -1700,6 +1729,21 @@ function startBlank() {
   markChanged("accounts", cash);
 }
 
+function resetBlankTotal(typed="") {
+  if (String(typed).trim().toUpperCase() !== "BORRAR") throw new Error("Escribe BORRAR para confirmar.");
+  snapshotForUndo(); const stamp=nowMs(); let changed=0;
+  for(const name of TABLES) for(const row of tables[name]){ if(!row._del){row._del=1;row.deletedAt=new Date().toISOString();row._v=(row._v||0)+1;row._u=stamp;enqueue(name,row.id,"",{resetBatch:true});changed++;} }
+  enqueue("meta","settings","",{resetBatch:true,version:stamp,meta:{app:"pocima",version:2,blankAt:new Date().toISOString(),blankGeneration:stamp}});
+  libFilter={query:"",type:"all",account:"all"}; sheetHtml=""; hechizo=null;
+  try{for(const k of Object.keys(localStorage)) if(/pocima-borrador|pocima-pliegues/.test(k)) localStorage.removeItem(k);}catch{}
+  saveLocal(); scheduleSync(); return {changed,generation:stamp};
+}
+function purgeConfirmedTombstones(){
+  // Solo tras cola vacía: los tombstones ya confirmados no deben resucitar ni bloquear ids/nombres nuevos.
+  if(queue.length) return 0; let n=0;
+  for(const name of TABLES){const before=tables[name].length;tables[name]=tables[name].filter(r=>!r._del);n+=before-tables[name].length;}
+  if(n) saveLocal(); return n;
+}
 /* ---------- AFI Universal: valor cuota oficial ---------- */
 async function refreshAfi() {
   const acc = visible("accounts").find((a) => a.unitsMicro > 0 && /afi/i.test(`${a.name} ${a.bank}`));
@@ -1994,6 +2038,7 @@ async function syncNow() {
       setNotice(`Sincronizando ${pluralUnit(w.count, w.unit)}…`, "warn", { key: `sync:${w.id}`, undoSnapshot: w.undoSnapshot });
     }
   }
+  for(const op of queue) if(op.state!=="error") op.state="uploading";
   FB.syncing = true;
   const syncGen = FB.syncGen || 0;
   const adapter = FB.adapter;
@@ -2076,7 +2121,7 @@ async function syncNow() {
       } catch (opErr) {
         opErrors++;
         const queued = queue.find((q) => q.opId === op.opId);
-        if (queued) queued.attempts = (queued.attempts || 0) + 1;
+        if (queued) { queued.attempts=(queued.attempts||0)+1; queued.state="error"; queued.lastError=String(opErr?.message||opErr||"error"); }
         if (Date.now() > syncDeadlineAt) break;
       }
     }
@@ -2094,6 +2139,7 @@ async function syncNow() {
       FB.pendingMergeUid = "";
       saveSyncCursor();
     }
+    purgeConfirmedTombstones();
     saveLocal();
     settleSyncWaiters("ok");
     if (changedLocal) render();
@@ -3594,6 +3640,8 @@ function buildImportPreview(extracted, sourceKind) {
       commissionSource: r.commissionSource || (commissionCents > 0 ? "banco" : ""),
       categoryName: cat ? cat.name : "",
       categoryId: cat?.id ?? null,
+      categorySource: cat ? (match && match.categoryId===cat.id ? "movimiento ya registrado" : wantedCat ? "concepto/comercio" : "movimiento parecido") : "",
+      destinationSource: dest ? "cuenta propia reconocida" : (["transfer","card_payment"].includes(r.type)&&r.direction==="debit" ? "Tercero/no reconocida" : ""),
       matchMovementId: match?.id ?? null,
       matchLabel: match
         ? (r.isAccumulatedGain && match.amountCents !== r.amountCents
@@ -4299,7 +4347,7 @@ function upcomingHtml(data) {
         </button>`;
       }).join("")}
     </div></details>`).join("")}
-    ${groups.some((g) => g.kind === "mover") ? `<p class="tiny dim" style="margin-top:.5rem">Mover entre tus cuentas no resta de Te queda.</p>` : ""}
+    ${groups.some((g) => g.kind === "mover") ? `<p class="tiny dim" style="margin-top:.5rem">Mover entre tus cuentas no es compromiso de gasto.</p>` : ""}
     <button type="button" class="btn-soft" style="margin-top:.75rem" data-action="goto" data-tab="plan">${icon("map", 20)} Mapa</button>
   </div>`;
 }
@@ -4321,10 +4369,13 @@ function calderoHtml(data) {
       ${monthNavHtml()}
     </div>
     <div class="hero">
-      <p class="kicker">${icon("sparkle", 18)} Te queda</p>
-      <p class="left ${s.leftCents < 0 ? "neg" : ""}">${fmt(s.leftCents)}</p>
-      ${month === currentMonth && (s.pendingCount > 0 || s.expectedIncomeCurrentCents > 0) ? `<p class="small dim" style="margin-top:.5rem">Líquido − ${s.pendingCount} compromiso${s.pendingCount === 1 ? "" : "s"} vencidos/este mes (${fmt(s.pendingCents)})${s.expectedIncomeCurrentCents > 0 ? ` · sin contar entra ${fmt(s.expectedIncomeCurrentCents)} · con eso ${fmt(s.leftCents + s.expectedIncomeCurrentCents)}` : ""}</p>` : ""}
-      ${month > currentMonth ? `<p class="small dim" style="margin-top:.5rem">Líquido + entra ${fmt(s.projectedIncomeCents)} − compromisos ${fmt(s.pendingCents + s.projectedPendingCents)}</p>` : ""}
+      <p class="kicker">${icon("sparkle", 18)} Líquido disponible</p>
+      <p class="left ${s.liquidDopCents < 0 ? "neg" : ""}">${fmt(s.liquidDopCents)}</p>
+      <div class="mini-grid">
+        <button type="button" class="mini" data-action="goto" data-tab="plan"><p class="dim">Compromisos pendientes</p><p class="v">${fmt(s.pendingCents)}</p><p class="sub">${s.pendingCount} vencidos/este mes · ver</p></button>
+        <button type="button" class="mini" data-action="goto" data-tab="plan"><p class="dim">Ingresos esperados</p><p class="v">${fmt(month > currentMonth ? s.projectedIncomeCents : s.expectedIncomeCurrentCents)}</p><p class="sub">aparte · ver</p></button>
+        <div class="mini"><p class="dim">Proyección</p><p class="v">${fmt(s.leftCents + (month===currentMonth?s.expectedIncomeCurrentCents:0))}</p><p class="sub">líquido − compromisos + entra</p></div>
+      </div>
       <div class="flow-grid">
         <button type="button" class="flow in" data-action="goto" data-tab="movimientos" data-flow="in">
           <span class="lbl green">${icon("income", 20)} Entró</span><span class="amt green">${fmt(s.incomeCents)}</span>
@@ -4399,6 +4450,7 @@ function backupBoxHtml() {
       <button type="button" class="btn-soft" data-action="import-backup-ask">${icon("upload", 20)} Importar</button>
     </div>
     <p class="tiny dim" style="margin-top:.5rem">Al importar eliges: <b>Reemplazar</b> todo o <b>Fusionar</b> sin borrar lo actual. Podrás deshacer.</p>
+    <button type="button" class="btn-soft btn-block" style="margin-top:.75rem" data-action="reset-blank-ask">Empezar en blanco · borrar todo</button>
     <input type="file" id="backup-file" accept=".json,application/json" class="hidden" aria-label="Elegir archivo de respaldo">
     <div id="backup-pending"></div>
   </section>`;
@@ -4527,17 +4579,17 @@ function mapaHtml(data) {
       expectedByCat.set(r.categoryId, (expectedByCat.get(r.categoryId) ?? 0) + r.amountCents - r.stepCents);
     }
   }
-  const extraByCat = new Map();
+  const extraByCat = new Map(); const committedByCat = new Map();
   for (const r of data.recurrents) {
-    if (!["expense", "fee"].includes(r.type) || r.categoryId == null || r.everyDays <= 45 || !r.active) continue;
+    if (!r.active || r.categoryId == null || !["expense","fee","transfer","card_payment","loan_payment"].includes(r.type)) continue;
+    if (r.type==="transfer" && !isThirdPartyTransfer(r)) continue;
+    const occs = recurrentOccurrencesUntil(r, `${month}-31`).filter(o=>o.date.startsWith(month));
+    if (occs.length) { const accById=new Map(data.accounts.map(a=>[a.id,a])); committedByCat.set(r.categoryId,(committedByCat.get(r.categoryId)??0)+occs.reduce((sum,o)=>sum+o.amountCents+recurrentCommissionCents(r,o.amountCents,accById),0)); }
+    if (!["expense", "fee"].includes(r.type) || r.everyDays <= 45) continue;
     const entry = extraByCat.get(r.categoryId) ?? { cents: 0, names: [], dueNames: [] };
     entry.names.push(r.name);
     const occ = recurrentOccurrenceInMonth(r, month);
-    if (occ) {
-      const accById = new Map(data.accounts.map((a) => [a.id, a]));
-      entry.cents += occ.amountCents + recurrentCommissionCents(r, occ.amountCents, accById);
-      entry.dueNames.push(r.name);
-    }
+    if (occ) { const accById = new Map(data.accounts.map((a) => [a.id, a])); entry.cents += occ.amountCents + recurrentCommissionCents(r, occ.amountCents, accById); entry.dueNames.push(r.name); }
     extraByCat.set(r.categoryId, entry);
   }
   const incomeCats = data.categories.filter((c) => c.kind === "income");
@@ -4559,9 +4611,12 @@ function mapaHtml(data) {
     const extra = extraByCat.get(c.id);
     const target = isIncome ? expectedByCat.get(c.id) ?? 0 : c.budgetCents + (extra?.cents ?? 0);
     const history = historyByCat.get(c.id) ?? 0;
+    const committed = isIncome ? 0 : (committedByCat.get(c.id) ?? 0);
+    const available = target - done - committed;
     const pct = target > 0 ? Math.min(100, (done / target) * 100) : 0;
-    const amountText = target > 0 ? `${fmt(done)} / ${fmt(target)}`
-      : done > 0 ? fmt(done) : isIncome ? "sin esperado" : "sin límite";
+    const amountText = isIncome
+      ? (target > 0 ? `Recibido ${fmt(done)} de esperado ${fmt(target)}` : done > 0 ? `Recibido ${fmt(done)} · sin esperado` : "Recibido RD$0.00 · sin esperado")
+      : (target > 0 ? `Gastado ${fmt(done)} de límite ${fmt(target)}` : `Gastado ${fmt(done)} · sin límite`);
     return `<div class="cat">
       <div class="cat-head">
         <span class="cat-name"><span class="swatch" style="background:${esc(c.color)}">${icon(categoryIcon(c), 20)}</span><span class="txt">${esc(c.name)}</span></span>
@@ -4570,9 +4625,10 @@ function mapaHtml(data) {
           ${deleteBtnHtml("categories", c.id, `Eliminar ${c.name}`)}
         </span>
       </div>
-      <p class="small right ${target > 0 || done > 0 ? "bold" : "dim"}">${amountText}</p>
-      ${target > 0 ? `<div class="bar thin"><div style="width:${pct}%;background:${!isIncome && pct >= 100 ? "#e63946" : esc(c.color)}"></div></div>` : ""}
-      ${!isIncome && extra && extra.names.length ? `<p class="tiny dim" style="margin-top:.4rem">${extra.dueNames.length ? `Incluye ${esc(extra.dueNames.join(", "))} este mes` : `${esc(extra.names.join(", "))} no toca este mes`}</p>` : ""}
+      <button type="button" class="small right bold" style="width:100%;text-align:right" data-action="category-detail" data-id="${c.id}">${amountText} ›</button>
+      ${target > 0 ? `<div class="bar thin"><div style="width:${pct}%;background:${!isIncome && done > target ? "#e63946" : "#2fae7d"}"></div></div>` : ""}
+      ${!isIncome && target>0 ? `<p class="tiny dim" style="margin-top:.4rem">Comprometido por recurrentes ${fmt(committed)} · Disponible ${fmt(available)}${done>target?` · <b class="red">Te pasaste por ${fmt(done-target)}</b>`:done===target?" · Límite completo":""} · ${isPast?"incluye historial":"sin historial"}</p>` : ""}
+      ${!isIncome && extra?.dueNames.length ? `<p class="tiny dim">Límite incluye ${esc(extra.dueNames.join(", "))} este mes.</p>` : ""}
       ${!isPast && history !== 0 ? `<p class="tiny dim" style="margin-top:.4rem">Historial ya en tu saldo: ${fmt(history)}</p>` : ""}
     </div>`;
   };
@@ -4584,11 +4640,12 @@ function mapaHtml(data) {
     <details ${foldAttrs("mapa-ingresos")}><summary class="section-head fold-head" style="margin-top:0"><h3>${icon("income", 20)} Ingresos esperados</h3><span class="small dim">${isPast ? "recibido con historial / esperado" : "recibido sin historial / esperado"}</span><span class="fold-arrow">▾</span></summary>
     <div class="grid-gap">${incomeCats.map(renderCategory).join("")}${(expectedByCat.get(0) ?? 0) > 0 ? `<div class="cat"><p class="bold">Sin categoría</p><p class="small right bold">${fmt(expectedByCat.get(0))} esperado</p></div>` : ""}</div>
     ${incomeCats.length === 0 ? `<p class="empty">Sin categorías de ingreso todavía.</p>` : ""}
-    ${(totalExpected > 0 || totalReceived > 0) ? `<p class="total-line">Total ${fmt(totalReceived)}${totalExpected > 0 ? ` / ${fmt(totalExpected)}` : ""}</p>` : ""}</details>
+    ${data.recurrents.filter(r=>r.type==="income"&&r.active).map(r=>{const occs=recurrentOccurrencesUntil(r,`${month}-31`).filter(o=>o.date.startsWith(month));const amt=occs.reduce((sum,o)=>sum+o.amountCents,0);return amt?`<p class="small dim">${esc(r.name)} · esperado ${fmt(amt)}${r.categoryId?` · ${esc(data.categories.find(c=>c.id===r.categoryId)?.name||"")}`:" · Sin categoría"}</p>`:"";}).join("")}
+    ${(totalExpected > 0 || totalReceived > 0) ? `<p class="total-line">Recibido ${fmt(totalReceived)}${totalExpected > 0 ? ` de esperado ${fmt(totalExpected)}` : ""}</p>` : ""}</details>
     <details ${foldAttrs("mapa-presupuesto")}><summary class="section-head fold-head"><h3>${icon("tag", 20)} Presupuesto de gastos</h3><span class="small dim">${isPast ? "gastado con historial / límite" : "gastado sin historial / límite"}</span><span class="fold-arrow">▾</span></summary>
     <button type="button" class="btn-soft" data-action="new-category" style="margin-bottom:.5rem">${icon("plus", 16)} Categoría</button>
     <div class="grid-gap">${expenseCats.map(renderCategory).join("")}</div>
-    ${(totalLimit > 0 || totalSpent > 0) ? `<p class="total-line">Total ${fmt(totalSpent)}${totalLimit > 0 ? ` / ${fmt(totalLimit)}` : ""}</p>` : ""}</details>
+    ${(totalLimit > 0 || totalSpent > 0) ? `<p class="total-line">Gastado ${fmt(totalSpent)}${totalLimit > 0 ? ` de límite ${fmt(totalLimit)}` : ""}</p>` : ""}</details>
     <details ${foldAttrs("mapa-recurrentes")}><summary class="section-head fold-head"><h3>${icon("recurrent", 20)} Recurrentes y compromisos</h3><span class="fold-arrow">▾</span></summary>
     <button type="button" class="btn-soft" data-action="new-recurrent" style="margin-bottom:.5rem">${icon("plus", 16)} Recurrente</button>
     <div class="grid-gap">
@@ -4603,7 +4660,7 @@ function mapaHtml(data) {
           <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:.5rem">
             <div>
               <p class="bold">${icon("recurrent", 20)} ${esc(r.name)}${!r.active ? " (pausado)" : ""}</p>
-              <p class="small dim">${RECURRENT_KIND_LABEL[recurrentKind(r, data)]} · ${fmt(r.amountCents)}${effCommission ? ` + ${fmt(effCommission)} comisión` : ""}${accName(r.accountId) ? ` · ${esc(accName(r.accountId))}` : ""}${accName(r.toAccountId) ? ` → ${esc(accName(r.toAccountId))}` : (isThirdPartyTransfer(r) ? " → Tercero" : "")}</p>
+              <p class="small dim">${RECURRENT_KIND_LABEL[recurrentKind(r, data)]}${r.categoryId?` · ${esc(data.categories.find(c=>c.id===r.categoryId)?.name||"")}`:" · Sin categoría"} · ${fmt(r.amountCents)}${effCommission ? ` + ${fmt(effCommission)} comisión` : ""}${accName(r.accountId) ? ` · ${esc(accName(r.accountId))}` : ""}${accName(r.toAccountId) ? ` → ${esc(accName(r.toAccountId))}` : (isThirdPartyTransfer(r) ? " → Tercero" : "")}</p>
               <p class="small dim">${dateLabel(r.nextDate)} · cada ${r.everyDays} días${r.stepCents ? ` · +${fmt(r.stepCents)}` : ""}</p>
               ${blocks && src ? `<p class="small bold" style="color:#b91c1c">${esc(shortAccountName(src.name))} no alcanza · tiene ${fmt(src.balanceCents, src.currency)}</p>` : ""}
             </div>
@@ -4652,7 +4709,7 @@ function tesoroHtml(data) {
             </div>
           </div>
           <p class="big-amt">${fmt(g.currentComputedCents)}</p>
-          <p class="small" style="opacity:.8">${g.targetCents > 0 ? `${pct.toFixed(1)}% de ${fmt(g.targetCents)} · ` : "Sin meta de monto · "}${g.monthlyCents > 0 ? `aporte ${fmt(g.monthlyCents)}/mes · ` : ""}${g.accountId != null ? `progreso = saldo de ${esc(data.accounts.find(a=>a.id===g.accountId)?.name || "la cuenta vinculada")}` : "progreso = aportes registrados"}</p>
+          <p class="small" style="opacity:.8">${g.targetCents > 0 ? `${pct.toFixed(1)}% de ${fmt(g.targetCents)} · ` : "Sin meta de monto · "}${g.monthlyCents > 0 ? `aporte ${fmt(g.monthlyCents)}/mes · ` : ""}${g.accountId != null ? `progreso según saldo de ${esc(data.accounts.find(a=>a.id===g.accountId)?.name || "la cuenta vinculada")}` : "progreso = aportes registrados"}</p>
           ${g.targetCents > 0 ? `<div class="bar" style="background:rgba(255,255,255,.7)"><div style="width:${pct}%;background:var(--petrol)"></div></div>` : ""}
           <button type="button" class="chip" style="margin-top:.75rem" data-action="contribute-goal" data-id="${g.id}">${icon("plus", 16)} Aportar</button>
         </article>`;
@@ -5339,6 +5396,12 @@ function openCategoryForm(category) {
       </div>
       ${kind === "income" && linkedIncome ? `<p class="small dim">Sale del recurrente ${esc(linkedIncome.name)} · se cuenta una sola vez.</p>` : ""}
       ${kind === "expense" && linkedExtras.length ? `<p class="small dim">Base sin ${linkedExtras.map((r) => `${esc(r.name)} ${fmt(r.amountCents)}`).join(", ")}: se suma solo el mes que toca.</p>` : ""}
+      <div class="cols2">
+        ${field("Icono", `<select class="input" name="icon" aria-label="Icono de categoría"><option value="">Automático</option>${window.PocimaIcons.iconNames.map(n=>`<option value="${n}" ${c?.iconManual&&c?.icon===n?"selected":""}>${esc(window.PocimaIcons.labels[n]||n)}</option>`).join("")}</select>`)}
+        ${field("Color", `<select class="input" name="color" aria-label="Color de categoría"><option value="">Automático</option>${CATEGORY_COLORS.map(col=>`<option value="${col}" ${c?.colorManual&&c?.color===col?"selected":""}>${col}</option>`).join("")}</select>`)}
+      </div>
+      ${c && /internet/.test(norm(c.name)) && /cel/.test(norm(c.name)) ? `<button type="button" class="btn-soft" data-action="split-internet-cel" data-id="${c.id}">Separar en Internet y Celular</button>` : ""}
+      <label class="check hidden" id="cat-confirm-wrap"><input type="checkbox" name="confirmTypeChange"> Confirmo cambiar el tipo y migrar asociados</label>
       <p id="cat-error" role="alert" class="small bold red hidden"></p>
       <button type="submit" class="btn-gold">Guardar</button>
     </form>`);
@@ -5357,10 +5420,17 @@ function openCategoryForm(category) {
         ? "El esperado sale de un recurrente: créalo abajo en Recurrentes y elige esta categoría."
         : "Guarda primero la categoría sin esperado; luego crea su recurrente abajo eligiéndola.");
     }
-    saveCategory({
+    try { saveCategory({
       id: c?.id, name: String(fd.get("name")).trim(), kind: fd.get("kind"),
-      budgetCents: fd.get("kind") === "income" ? 0 : cents, color: c?.color ?? "#8bc34a",
-    });
+      budgetCents: fd.get("kind") === "income" ? 0 : cents,
+      icon: String(fd.get("icon")||""), iconManual: fd.get("icon")?1:0,
+      color: String(fd.get("color")||c?.color||""), colorManual: fd.get("color")?1:0,
+      confirmTypeChange: Boolean(fd.get("confirmTypeChange")),
+    }); } catch(ex) {
+      if (/Cambiar el tipo/.test(ex.message)) $("#cat-confirm-wrap")?.classList.remove("hidden");
+      if (ex.existingCategoryId) { err(ex.message+" Toca Guardar otra vez para abrirla."); if(e.target.dataset.openExisting){openCategoryForm(deriveState(month).categories.find(x=>x.id===ex.existingCategoryId));} e.target.dataset.openExisting="1"; return; }
+      return err(ex.message);
+    }
     if (fd.get("kind") === "income" && linkedIncome && cents !== linkedIncome.amountCents) {
       saveRecurrent({ ...linkedIncome, amountCents: cents });
     }
@@ -5370,6 +5440,26 @@ function openCategoryForm(category) {
   });
 }
 
+function openCategoryDetail(id){
+  const data=deriveState(month); const c=data.categories.find(x=>x.id===id); if(!c)return;
+  const movs=data.movements.filter(m=>m.categoryId===id&&m.date.startsWith(month));
+  const recs=data.recurrents.filter(r=>r.categoryId===id&&r.active);
+  const spent=movs.filter(m=>m.affectsBalance).reduce((sum,m)=>sum+(m.type==="refund"?-m.amountCents:m.amountCents+(m.commissionCents||0)),0);
+  openSheet(c.name,"tag",`<p class="small dim">${c.kind==="income"?"Ingreso":"Gasto"} · ${monthLabel(month)} · ${c.kind==="income"?`Recibido ${fmt(spent)}`:`Gastado ${fmt(spent)} de límite ${fmt(c.budgetCents||0)}`}</p>
+  <h3 class="section-head">Movimientos</h3>${movs.length?movs.map(m=>`<p class="small">${dateLabel(m.date)} · ${esc(m.concept)} · ${esc(data.accounts.find(a=>a.id===m.accountId)?.name||"")} · <b>${fmt(m.amountCents+(m.commissionCents||0))}</b> · ${esc(m.source||"manual")}${m.affectsBalance?"":" · historial"}</p>`).join(""):`<p class="empty">Sin movimientos este mes.</p>`}
+  <h3 class="section-head">Recurrentes comprometidos</h3>${recs.length?recs.map(r=>`<p class="small">${esc(r.name)} · ${fmt(r.amountCents)} · ${dateLabel(r.nextDate)}</p>`).join(""):`<p class="empty">Sin recurrentes.</p>`}
+  <button type="button" class="btn-gold btn-block" data-action="edit-category" data-id="${c.id}">Editar límite/categoría</button>`);
+}
+function openResetBlank(){
+  openSheet("Empezar en blanco","shield",`<form id="reset-form" class="form">
+    <p class="small">Borra <b>todo</b>: movimientos, saldos, cuentas, categorías, presupuestos, recurrentes, metas, préstamos y cashback, en el teléfono y en la nube al sincronizar.</p>
+    <button type="button" class="btn-soft" data-action="export-backup">Exportar respaldo primero</button>
+    <label class="check"><input type="checkbox" name="exported" required> Ya exporté o no necesito respaldo</label>
+    ${field("Escribe BORRAR",`<input class="input" name="typed" aria-label="Escribe BORRAR" autocomplete="off">`)}
+    <p id="reset-error" class="small bold red"></p>
+    <button type="submit" class="btn-gold">Borrar todo y empezar en blanco</button></form>`);
+  $("#reset-form").addEventListener("submit",e=>{e.preventDefault();const fd=new FormData(e.target);try{const r=resetBlankTotal(fd.get("typed"));sheetHtml="";announceChange({count:Math.max(1,r.changed),unit:"cambio",done:"En blanco. Sin datos.",doneKey:"reset",undo:true});tab="cuentas";render();}catch(ex){$("#reset-error").textContent=ex.message;}});
+}
 function openRecurrentForm(recurrent) {
   const data = deriveState(month);
   const r = recurrent;
@@ -5719,6 +5809,7 @@ function renderHechizo(view = null) {
         ${data.accounts.map((a) => `<option value="${a.id}" ${String(h.accountId) === String(a.id) ? "selected" : ""}>${esc(a.name)}${a.last4 ? ` ···${esc(a.last4)}` : ""} · ${a.currency === "USD" ? "US$" : "RD$"}</option>`).join("")}</select>`)}
       <label class="check"><input type="checkbox" id="hz-history" aria-label="Guardar como historial sin mover saldos" ${h.asHistory ? "checked" : ""}>
         <span><b>Historial</b> (no mueve saldos)</span></label>
+      ${!h.asHistory && p.periodEnd && p.periodEnd < data.today ? `<p role="alert" class="warn-box">Estado pasado sin Historial: aplicaría movimientos viejos a saldos de hoy. Marca Historial o confirma abajo.</p><label class="check"><input type="checkbox" id="hz-apply-old" ${h.applyOldConfirmed?"checked":""}> Confirmo aplicar a saldos de hoy</label>` : ""}
       ${p.warning ? `<p role="alert" class="warn-box">${esc(p.warning)}</p>` : ""}
       ${currencyMismatch ? `<p role="alert" class="error-box">Filas en otra moneda que ${esc(selectedAccount?.name || "")}.</p>` : ""}
       ${!balanceOk && !p.warning.includes("No cuadra") ? `<p role="alert" class="warn-box">No cuadra: ${fmt((p.openingCents ?? 0) + signedSum, p.currency)} ≠ ${fmt(p.closingCents ?? 0, p.currency)}.</p>` : ""}
@@ -5738,7 +5829,7 @@ function renderHechizo(view = null) {
             <label class="amount-wrap"><span class="tiny dim">Monto</span>
             <input class="amount" data-hz="amount" data-i="${i}" aria-label="Monto del movimiento" inputmode="decimal" placeholder="0.00" value="${r.amountCents ? toInput(r.amountCents) : ""}"></label>
           </div>
-          ${!r.categoryId ? `<span class="small" style="display:block;color:#991b1b;margin-top:.35rem"><b>Sin categoría:</b> elige una o déjala así a propósito.</span>` : ""}
+          ${!r.categoryId ? `<span class="small" style="display:block;color:#991b1b;margin-top:.35rem"><b>Sin categoría:</b> elige una o déjala así a propósito.</span>` : `<span class="tiny dim" style="display:block;margin-top:.35rem">Categoría por ${esc(r.categorySource||"concepto")}${r.destinationSource?` · Destino: ${esc(r.destinationSource)}`:""}</span>`}
           ${r.reviewReasons?.length ? `<span class="small" style="display:block;color:#991b1b;margin-top:.35rem"><b>Revisar:</b> ${esc(r.reviewReasons.join(", "))}</span>
           <label class="check" style="margin-top:.35rem"><input type="checkbox" data-hz="reviewed" data-i="${i}" ${r.reviewed ? "checked" : ""} aria-label="Confirmo que revisé esta fila"><span>Confirmo que lo revisé</span></label>` : ""}
           <div class="grid2">
@@ -5776,7 +5867,7 @@ function renderHechizo(view = null) {
       </div>
       <button type="button" class="btn-soft" data-action="hz-add-row">${icon("plus", 16)} Añadir fila</button>
       <button type="button" class="btn-gold" data-action="hz-confirm"
-        ${!h.accountId || currencyMismatch || includedCount === 0 || invalidIncluded ? "disabled" : ""}>
+        ${!h.accountId || currencyMismatch || includedCount === 0 || invalidIncluded || (!h.asHistory && p.periodEnd && p.periodEnd < data.today && !h.applyOldConfirmed) ? "disabled" : ""}>
         Guardar ${includedCount} movimiento${includedCount === 1 ? "" : "s"}</button>
       ${h.error ? `<p role="alert" class="warn-box">${esc(h.error)}</p>` : ""}
       ${!h.accountId ? `<p class="small dim">Elige la cuenta.</p>` : ""}
@@ -5969,6 +6060,7 @@ function bindHechizo() {
     renderHechizo(view);
   });
   const historyChk = $("#hz-history");
+  const applyOldChk = $("#hz-apply-old"); if (applyOldChk) applyOldChk.addEventListener("change",()=>{hechizo.applyOldConfirmed=applyOldChk.checked;renderHechizo();});
   if (historyChk) historyChk.addEventListener("change", () => {
     const view = captureHechizoView(historyChk);
     h.asHistory = historyChk.checked;
@@ -6219,6 +6311,9 @@ document.addEventListener("click", async (e) => {
       case "new-account": openAccountForm(null); break;
       case "edit-account": openAccountForm(data.accounts.find((a) => a.id === Number(btn.dataset.id))); break;
       case "new-category": openCategoryForm(null); break;
+      case "category-detail": openCategoryDetail(Number(btn.dataset.id)); break;
+      case "split-internet-cel": { const r=splitInternetCelCategory(Number(btn.dataset.id)); sheetHtml=""; announceChange({count:Math.max(1,r.moved),unit:"cambio",done:"Internet y Celular separados.",doneKey:"split",undo:true}); render(); break; }
+      case "reset-blank-ask": openResetBlank(); break;
       case "edit-category": openCategoryForm(data.categories.find((c) => c.id === Number(btn.dataset.id))); break;
       case "new-recurrent": openRecurrentForm(null); break;
       case "edit-recurrent": openRecurrentForm(data.recurrents.find((r) => r.id === Number(btn.dataset.id))); break;
@@ -6277,11 +6372,13 @@ document.addEventListener("click", async (e) => {
         render();
         break;
       case "claim-data": {
+        if (btn.dataset.confirmed!=="1"){btn.dataset.confirmed="1";btn.textContent="Confirmar: son míos, subir a esta cuenta sin duplicar";break;}
         if (FB.user?.uid) { setLocalOwner(FB.user.uid); pendingClaimUid = ""; prepareMergeForUser(FB.user); render();
           if (queue.length) announceChange({ count: queue.length, unit: "cambio", done: "Sincronizado.", doneKey: "sesion" }); else void syncNow(); }
         break;
       }
       case "claim-blank": {
+        if (btn.dataset.confirmed!=="1"){btn.dataset.confirmed="1";btn.textContent="Confirmar: no son míos, guardar aparte y empezar en blanco";break;}
         if (FB.user?.uid) {
           stashLocal(`sin-cuenta:${new Date().toISOString()}`);
           loadStash(FB.user.uid);
