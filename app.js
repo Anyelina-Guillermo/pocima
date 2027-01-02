@@ -1506,13 +1506,30 @@ function splitInternetCelCategory(id){
   src._del=1;src.deletedAt=new Date().toISOString();markChanged("categories",src); return {internetId:internet.id,celularId:celular.id,moved};
 }
 
+const cashAccountOf = (rows) => rows.find((a) => a.kind === "cash" && /efectivo/i.test(a.name || "")) ||
+  rows.find((a) => a.kind === "cash") ||
+  rows.find((a) => /efectivo/i.test(a.name || "") && a.kind !== "credit" && a.kind !== "blocked");
 function saveRecurrent(args) {
   snapshotForUndo();
   const { id, ...rest } = args;
   const values = { ...rest };
   if (!isValidDate(values.nextDate)) throw new Error("Pon la próxima fecha del recurrente.");
   values.everyDays = Math.max(1, Number(values.everyDays) || 30);
-  if (values.accountId && values.accountId === values.toAccountId) throw new Error("Origen y destino son la misma cuenta.");
+  const accRows0 = visible("accounts");
+  if (values.type === "income") {
+    // Ingreso no tiene origen: accountId es la cuenta DESTINO donde entra.
+    // Sin elegir, entra a Efectivo (así cobra su salario); no bloquea.
+    if (!values.accountId) values.accountId = cashAccountOf(accRows0)?.id ?? null;
+    if (!values.accountId) throw new Error("Elige la cuenta destino donde entra.");
+    values.toAccountId = null; values.thirdParty = 0;
+  } else {
+    if (!values.accountId) throw new Error("Elige la cuenta origen.");
+    if (!["transfer", "card_payment"].includes(values.type)) values.toAccountId = null;
+  }
+  if (values.accountId && !accRows0.some((a) => a.id === values.accountId)) {
+    throw new Error(values.type === "income" ? "Elige la cuenta destino donde entra." : "Elige la cuenta origen.");
+  }
+  if (values.accountId && values.accountId === values.toAccountId) throw new Error("Origen y destino son la misma cuenta. Elige otra destino.");
   if (values.type === "card_payment" && !values.toAccountId) throw new Error("Elige la tarjeta que pagas.");
   values.thirdParty = values.type === "transfer" && !values.toAccountId && !values.goalId && values.thirdParty ? 1 : 0;
   if (values.type === "transfer" && !values.toAccountId && !values.goalId && !values.thirdParty) {
@@ -1549,6 +1566,10 @@ function registerRecurrent(id, date = todayDO(), opts = {}) {
   const dup = visible("movements").find((m) => m.bankRef === ref);
   if (dup) return dup.id;
   const accRows = visible("accounts");
+  if (r.type === "income" && !accRows.some((a) => a.id === r.accountId)) {
+    r.accountId = cashAccountOf(accRows)?.id ?? null; // recurrente viejo sin destino: entra a Efectivo
+    if (!r.accountId) throw new Error("Elige la cuenta destino donde entra.");
+  }
   const srcAcc = accRows.find((a) => a.id === r.accountId);
   const dstAcc = accRows.find((a) => a.id === r.toAccountId);
   const effectiveCommission = recurrentCommissionCents(r, r.amountCents, srcAcc, dstAcc);
@@ -4709,7 +4730,7 @@ function mapaHtml(data) {
           <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:.5rem">
             <div>
               <p class="bold">${icon("recurrent", 20)} ${esc(r.name)}${!r.active ? " (pausado)" : ""}</p>
-              <p class="small dim">${RECURRENT_KIND_LABEL[recurrentKind(r, data)]}${r.categoryId?` · ${esc(data.categories.find(c=>c.id===r.categoryId)?.name||"")}`:" · Sin categoría"} · ${fmt(r.amountCents)}${effCommission ? ` + ${fmt(effCommission)} comisión` : ""}${accName(r.accountId) ? ` · ${esc(accName(r.accountId))}` : ""}${accName(r.toAccountId) ? ` → ${esc(accName(r.toAccountId))}` : (isThirdPartyTransfer(r) ? " → Tercero" : "")}</p>
+              <p class="small dim">${RECURRENT_KIND_LABEL[recurrentKind(r, data)]}${r.categoryId?` · ${esc(data.categories.find(c=>c.id===r.categoryId)?.name||"")}`:" · Sin categoría"} · ${fmt(r.amountCents)}${effCommission ? ` + ${fmt(effCommission)} comisión` : ""}${accName(r.accountId) ? ` · ${r.type === "income" ? "entra a " : ""}${esc(accName(r.accountId))}` : ""}${accName(r.toAccountId) ? ` → ${esc(accName(r.toAccountId))}` : (isThirdPartyTransfer(r) ? " → Tercero" : "")}</p>
               <p class="small dim">${dateLabel(r.nextDate)} · cada ${r.everyDays} días${r.stepCents ? ` · +${fmt(r.stepCents)}` : ""}</p>
               ${blocks && src ? `<p class="small bold" style="color:#b91c1c">${esc(shortAccountName(src.name))} no alcanza · tiene ${fmt(src.balanceCents, src.currency)}</p>` : ""}
             </div>
@@ -4920,10 +4941,16 @@ function openSheet(title, iconName, inner) {
 }
 function closeSheet() { sheetHtml = ""; render(); }
 const field = (label, inner) => `<label class="field"><span>${label}</span>${inner}</label>`;
-const accountOptions = (data, selected, withBalance = true) =>
-  data.accounts.map((a) => `<option value="${a.id}" ${String(selected ?? "") === String(a.id) ? "selected" : ""}>${esc(a.name)}${withBalance ? (a.kind === "credit"
+const accountOptions = (data, selected, withBalance = true) => {
+  // Efectivo es una cuenta más: siempre en las opciones (primero, sin duplicar).
+  const seen = new Set();
+  const rows = [...data.accounts].sort((a, b) =>
+    ((b.kind === "cash" || /efectivo/i.test(b.name || "")) - (a.kind === "cash" || /efectivo/i.test(a.name || ""))))
+    .filter((a) => !seen.has(a.id) && seen.add(a.id));
+  return rows.map((a) => `<option value="${a.id}" ${String(selected ?? "") === String(a.id) ? "selected" : ""}>${esc(a.name)}${withBalance ? (a.kind === "credit"
     ? ` · debes ${fmt(Math.max(0, a.balanceCents), a.currency)} · disp. ${fmt(Math.max(0, a.availableCents), a.currency)}`
     : ` · ${fmt(a.balanceCents, a.currency)}`) : ""}</option>`).join("");
+};
 
 let movementPreset = {};
 function openMovementForm(preset = {}) {
@@ -5525,50 +5552,68 @@ function openResetBlank(){
 function openRecurrentForm(recurrent) {
   const data = deriveState(month);
   const r = recurrent;
-  const destInit = r?.toAccountId ??
+  const draftKey = `pocima-borrador-recurrente:${localOwner() || "local"}`;
+  const draft = (() => {
+    if (r) return null;
+    try { const d = JSON.parse(localStorage.getItem(draftKey) || "null"); return d && (d.name || d.amount) ? d : null; }
+    catch { return null; }
+  })();
+  const typeInit = r?.type ?? draft?.type ?? "expense";
+  const cashAcc = cashAccountOf(data.accounts);
+  const accountInit = r?.accountId ?? (draft?.accountId ? Number(draft.accountId) : null) ??
+    (typeInit === "income" ? cashAcc?.id ?? null : null);
+  const destInit = r?.toAccountId ?? (draft?.toAccountId || null) ??
     ((r?.thirdParty || (r && r.type === "transfer" && !r.goalId)) ? "third" : "");
   openSheet(r ? `Editar ${r.name}` : "Nuevo recurrente", "recurrent", `
     <form id="recurrent-form" class="form" method="post" onsubmit="return false" novalidate>
-      ${field("Nombre", `<input class="input" name="name" aria-label="Nombre del recurrente" maxlength="70" placeholder="Ej. Internet" value="${esc(r?.name ?? "")}">`)}
+      ${draft ? `<p class="warn-box" style="display:flex;justify-content:space-between">Borrador recuperado.
+        <button type="button" class="bold" style="border:0;background:transparent;color:var(--petrol);text-decoration:underline" data-action="discard-recurrent-draft">Descartar</button></p>` : ""}
+      ${field("Nombre", `<input class="input" name="name" aria-label="Nombre del recurrente" maxlength="70" placeholder="Ej. Internet" value="${esc(r?.name ?? draft?.name ?? "")}">`)}
       <div class="cols2">
         ${field("Tipo", `<select class="input" name="type" aria-label="Tipo de recurrente">
           ${["income", "expense", "transfer", "card_payment", "loan_payment", "fee"].map((k) =>
-            `<option value="${k}" ${(r?.type ?? "expense") === k ? "selected" : ""}>${TYPE_LABEL[k]}</option>`).join("")}</select>`)}
-        ${field("Monto", `<input class="input" name="amount" aria-label="Monto recurrente" inputmode="decimal" placeholder="0.00" value="${r ? moneyValue(r.amountCents) : ""}">`)}
+            `<option value="${k}" ${typeInit === k ? "selected" : ""}>${TYPE_LABEL[k]}</option>`).join("")}</select>`)}
+        ${field("Monto", `<input class="input" name="amount" aria-label="Monto recurrente" inputmode="decimal" placeholder="0.00" value="${r ? moneyValue(r.amountCents) : esc(draft?.amount ?? "")}">`)}
       </div>
       <div class="cols2">
-        <div id="rec-commission-wrap" class="${commissionApplies(r?.type ?? "expense") ? "" : "hidden"}">
-        ${field("Comisión", `<input class="input" name="commission" aria-label="Comisión recurrente" inputmode="decimal" placeholder="0.00" value="${r ? moneyValue(r.commissionCents) : ""}">`)}
+        <div id="rec-commission-wrap" class="${commissionApplies(typeInit) ? "" : "hidden"}">
+        ${field("Comisión", `<input class="input" name="commission" aria-label="Comisión recurrente" inputmode="decimal" placeholder="0.00" value="${r ? moneyValue(r.commissionCents) : esc(draft?.commission ?? "")}">`)}
         </div>
-        ${field("Sube cada vez", `<input class="input" name="step" aria-label="Incremento por vez" inputmode="decimal" placeholder="0.00" value="${r ? moneyValue(r.stepCents) : ""}">`)}
+        ${field("Sube cada vez", `<input class="input" name="step" aria-label="Incremento por vez" inputmode="decimal" placeholder="0.00" value="${r ? moneyValue(r.stepCents) : esc(draft?.step ?? "")}">`)}
       </div>
       <div id="rec-commission-note"></div>
-      ${field("Cuenta origen", `<select class="input" name="accountId" aria-label="Cuenta origen recurrente">
-        <option value="">Elige…</option>${accountOptions(data, r?.accountId)}</select>`)}
+      <label class="field"><span id="rec-account-label">${typeInit === "income" ? "Cuenta destino" : "Cuenta origen"}</span><select class="input" name="accountId" aria-label="${typeInit === "income" ? "Cuenta destino recurrente" : "Cuenta origen recurrente"}">
+        <option value="">Elige…</option>${accountOptions(data, accountInit)}</select></label>
       <div id="rec-dest-wrap">${field("Cuenta destino", `<select class="input" name="toAccountId" aria-label="Cuenta destino recurrente">
         <option value="">${r?.goalId ? "Meta (sin cuenta)" : "Ninguna"}</option>
         ${r?.goalId ? "" : `<option value="third" ${String(destInit) === "third" ? "selected" : ""}>Tercero</option>`}
         ${accountOptions(data, destInit, false)}</select>`)}</div>
       ${field("Categoría", `<select class="input" name="categoryId" aria-label="Categoría recurrente">
         <option value="">Sin categoría</option>
-        ${data.categories.map((c) => `<option value="${c.id}" ${String(r?.categoryId ?? "") === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>`)}
+        ${data.categories.map((c) => `<option value="${c.id}" ${String(r?.categoryId ?? draft?.categoryId ?? "") === String(c.id) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>`)}
       <div class="cols2">
         ${field("Cada cuántos días", `<select class="input" name="everyDays" aria-label="Frecuencia">
           ${[[7, "Semanal (7)"], [8, "Cada 8 días"], [15, "Quincenal (15)"], [30, "Mensual (30)"], [60, "Cada 2 meses (60)"], [365, "Anual (365)"]]
-            .map(([v, l]) => `<option value="${v}" ${String(r?.everyDays ?? 30) === String(v) ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
-        ${field("Próxima fecha", `<input class="input" type="date" name="nextDate" aria-label="Próxima fecha" value="${r?.nextDate ?? data.today}">`)}
+            .map(([v, l]) => `<option value="${v}" ${String(r?.everyDays ?? draft?.everyDays ?? 30) === String(v) ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
+        ${field("Próxima fecha", `<input class="input" type="date" name="nextDate" aria-label="Próxima fecha" value="${r?.nextDate ?? draft?.nextDate ?? data.today}">`)}
       </div>
-      <label class="check" style="background:transparent;padding:0"><input type="checkbox" name="active" ${!r || r.active ? "checked" : ""}> Activo</label>
-      ${field("Nota", `<input class="input" name="note" aria-label="Nota recurrente" maxlength="200" placeholder="Opcional" value="${esc(r?.note ?? "")}">`)}
+      <label class="check" style="background:transparent;padding:0"><input type="checkbox" name="active" ${r ? (r.active ? "checked" : "") : (!draft || draft.active ? "checked" : "")}> Activo</label>
+      ${field("Nota", `<input class="input" name="note" aria-label="Nota recurrente" maxlength="200" placeholder="Opcional" value="${esc(r?.note ?? draft?.note ?? "")}">`)}
       <p id="rec-error" role="alert" class="small bold red hidden"></p>
       <button type="submit" class="btn-gold">Guardar</button>
     </form>`);
   const form = $("#recurrent-form");
-  const srcInit = data.accounts.find((a) => a.id === r?.accountId);
+  const srcInit = data.accounts.find((a) => a.id === accountInit);
   const dstInit = data.accounts.find((a) => a.id === r?.toAccountId);
   let commissionTouched = Boolean(r) &&
     (r.commissionCents || 0) !== suggestedCommission(r.type, r.amountCents, srcInit, dstInit);
   const updateRecurrent = () => {
+    const fd0 = new FormData(form);
+    const t0 = fd0.get("type");
+    const label = $("#rec-account-label");
+    if (label) label.textContent = t0 === "income" ? "Cuenta destino" : "Cuenta origen";
+    form.elements.accountId.setAttribute("aria-label", t0 === "income" ? "Cuenta destino recurrente" : "Cuenta origen recurrente");
+    if (t0 === "income" && !form.elements.accountId.value && cashAcc) form.elements.accountId.value = String(cashAcc.id);
     const fd = new FormData(form);
     const t = fd.get("type");
     const amountCents = toCents(fd.get("amount"));
@@ -5591,6 +5636,14 @@ function openRecurrentForm(recurrent) {
   form.addEventListener("input", (e) => {
     if (e.target.name === "commission") commissionTouched = true;
     updateRecurrent();
+    if (!r) {
+      const fd = new FormData(form);
+      try {
+        if (String(fd.get("name") || "").trim() || fd.get("amount")) {
+          localStorage.setItem(draftKey, JSON.stringify(Object.fromEntries(fd.entries())));
+        } else localStorage.removeItem(draftKey);
+      } catch { /* sin almacenamiento: el formulario sigue */ }
+    }
   });
   updateRecurrent();
   form.addEventListener("submit", (e) => {
@@ -5603,8 +5656,15 @@ function openRecurrentForm(recurrent) {
     };
     if (!String(fd.get("name")).trim()) return err("Ponle un nombre.");
     if (toCents(fd.get("amount")) <= 0) return err("Pon un monto mayor que cero.");
-    if (!fd.get("accountId")) return err("Elige la cuenta origen.");
+    if (fd.get("type") === "income") {
+      if (!fd.get("accountId") && cashAcc) form.elements.accountId.value = String(cashAcc.id);
+      if (!form.elements.accountId.value) return err("Elige la cuenta destino donde entra.");
+    } else if (!fd.get("accountId")) return err("Elige la cuenta origen.");
     const destRaw = fd.get("toAccountId");
+    if (["transfer", "card_payment"].includes(fd.get("type")) && destRaw && destRaw !== "third" &&
+        String(fd.get("accountId")) === String(destRaw)) {
+      return err("Origen y destino son la misma cuenta. Elige otra destino.");
+    }
     const isThird = fd.get("type") === "transfer" && destRaw === "third" && !r?.goalId;
     if (fd.get("type") === "card_payment" && (!destRaw || destRaw === "third")) {
       return err("Elige la tarjeta que pagas.");
@@ -5617,7 +5677,7 @@ function openRecurrentForm(recurrent) {
         id: r?.id, name: String(fd.get("name")).trim(), type: fd.get("type"),
         amountCents: toCents(fd.get("amount")),
         commissionCents: commissionApplies(fd.get("type")) ? toCents(fd.get("commission")) : 0,
-        accountId: fd.get("accountId") ? Number(fd.get("accountId")) : null,
+        accountId: form.elements.accountId.value ? Number(form.elements.accountId.value) : null,
         toAccountId: destRaw && destRaw !== "third" && ["transfer", "card_payment"].includes(fd.get("type"))
           ? Number(destRaw) : null,
         thirdParty: isThird ? 1 : 0,
@@ -5628,6 +5688,7 @@ function openRecurrentForm(recurrent) {
         note: String(fd.get("note") || "").trim(),
       });
     } catch (ex) { return err(ex.message); }
+    try { localStorage.removeItem(draftKey); } catch { /* nada */ }
     sheetHtml = "";
     announceChange({ count: 1, unit: "cambio", done: "Recurrente guardado.", undo: true, doneKey: "recurrente" });
     render();
@@ -6393,6 +6454,9 @@ document.addEventListener("click", async (e) => {
       case "split-internet-cel": { const r=splitInternetCelCategory(Number(btn.dataset.id)); sheetHtml=""; announceChange({count:Math.max(1,r.moved),unit:"cambio",done:"Internet y Celular separados.",doneKey:"split",undo:true}); render(); break; }
       case "reset-blank-ask": openResetBlank(); break;
       case "edit-category": openCategoryForm(data.categories.find((c) => c.id === Number(btn.dataset.id))); break;
+      case "discard-recurrent-draft":
+        try { for (const k of Object.keys(localStorage)) if (k.startsWith("pocima-borrador-recurrente")) localStorage.removeItem(k); } catch { /* nada */ }
+        openRecurrentForm(null); break;
       case "new-recurrent": openRecurrentForm(null); break;
       case "edit-recurrent": openRecurrentForm(data.recurrents.find((r) => r.id === Number(btn.dataset.id))); break;
       case "register-recurrent": {
