@@ -128,6 +128,7 @@ let undoSnapshot = null;
 let tab = "inicio";
 let month = todayDO().slice(0, 7);
 let sheetHtml = "";
+let sheetFresh = false;
 let libFilter = { query: "", type: "all", account: "all" };
 let deferredInstall = null;
 const foldState = (() => { try { return JSON.parse(localStorage.getItem("pocima-pliegues-v1") || "{}"); } catch { return {}; } })();
@@ -569,7 +570,7 @@ const pluralUnit = (count, unit) => `${count} ${unit}${count === 1 ? "" : "s"}`;
 function announceChange({ count = 1, unit = "cambio", done, doneKey = "", kind = "ok", undo = false } = {}) {
   const doneMsg = typeof done === "function" ? done : () => done || "Registrado.";
   const key = doneKey || `${unit}:${doneMsg(count)}`;
-  let waiter = syncNoticeWaiters.find((w) => w.key === key);
+  let waiter = syncNoticeWaiters.find((w) => w.key === key && w.doneMsg(w.count) === doneMsg(count));
   if (waiter) {
     waiter.count += count;
     for (const op of queue) waiter.opIds.add(op.opId);
@@ -589,20 +590,20 @@ function announceChange({ count = 1, unit = "cambio", done, doneKey = "", kind =
     if (!waiter.pendingShown) {
       waiter.pendingShown = true;
       setNotice(`${pluralUnit(waiter.count, unit)} guardado${waiter.count === 1 ? "" : "s"} · pendiente de sincronizar.`, "warn",
-        { key: `pending:${waiter.id}`, undoSnapshot: waiter.undoSnapshot });
+        { key: "pending:all", undoSnapshot: waiter.undoSnapshot });
     } else {
       setNotice(`${pluralUnit(waiter.count, unit)} guardado${waiter.count === 1 ? "" : "s"} · pendiente de sincronizar.`, "warn",
-        { key: `pending:${waiter.id}`, undoSnapshot: waiter.undoSnapshot });
+        { key: "pending:all", undoSnapshot: waiter.undoSnapshot });
     }
     return waiter;
   }
   waiter.syncNoticeShown = true;
-  setNotice(`Sincronizando ${pluralUnit(waiter.count, unit)}…`, "warn", { key: `sync:${waiter.id}`, undoSnapshot: waiter.undoSnapshot });
+  setNotice(`Sincronizando ${pluralUnit(Math.max(queue.length, waiter.count), "cambio")}…`, "warn", { key: "sync:all", undoSnapshot: waiter.undoSnapshot });
   scheduleSync();
   return waiter;
 }
 function clearWaiterNotices(waiters) {
-  const keys = new Set(waiters.flatMap((w) => [`sync:${w.id}`, `pending:${w.id}`]));
+  const keys = new Set(["sync:all", "pending:all", ...waiters.flatMap((w) => [`sync:${w.id}`, `pending:${w.id}`])]);
   noticeQueue = noticeQueue.filter((n) => !keys.has(n.key));
   if (noticeActive && keys.has(noticeActive.key)) finishNotice({ keepUndo: true });
 }
@@ -626,7 +627,7 @@ function settleSyncWaiters(status) {
       if (!w.pendingShown) {
         w.pendingShown = true;
         setNotice(`${pluralUnit(w.count, w.unit)} guardado${w.count === 1 ? "" : "s"} · pendiente de sincronizar.`, "warn",
-          { key: `pending:${w.id}`, undoSnapshot: w.undoSnapshot });
+          { key: "pending:all", undoSnapshot: w.undoSnapshot });
       }
     }
     return;
@@ -4466,7 +4467,7 @@ function syncBoxHtml() {
     <p id="sync-status" class="small" style="margin-top:.5rem">${syncStatusHtml()}</p>
     ${FB.user ? `<button type="button" class="btn-soft" style="margin-top:.75rem" data-action="logout">Cerrar sesión</button>
       <button type="button" class="btn-soft" style="margin-top:.75rem" data-action="sync-now">Sincronizar ahora</button>`
-    : `<form id="login-form" class="form" style="margin-top:.75rem">
+    : `<form id="login-form" class="form" method="post" onsubmit="return false" style="margin-top:.75rem">
         <label class="field"><span>Correo</span><input class="input" type="email" name="email" autocomplete="email" required aria-label="Correo" placeholder="tu@correo.com"></label>
         <label class="field"><span>Contraseña</span><input class="input" type="password" name="password" autocomplete="current-password" required minlength="6" aria-label="Contraseña" placeholder="••••••"></label>
         <div class="auth-actions">
@@ -4816,7 +4817,7 @@ function lockHtml() {
     <img src="icon-192.png" alt="Pócima">
     <h2 style="font-size:1.5rem;font-weight:800;margin-top:.75rem">Pócima</h2>
     <p class="dim" style="margin:.5rem 0 1rem">Tu dinero, sin hechizos raros.</p>
-    <form id="login-form" class="form" style="text-align:left">
+    <form id="login-form" class="form" method="post" onsubmit="return false" style="text-align:left">
       <label class="field"><span>Correo</span><input class="input" type="email" name="email" autocomplete="email" required aria-label="Correo" placeholder="tu@correo.com"></label>
       <label class="field"><span>Contraseña</span><input class="input" type="password" name="password" autocomplete="current-password" required minlength="6" aria-label="Contraseña" placeholder="••••••"></label>
       <div class="auth-actions">
@@ -4842,6 +4843,8 @@ function claimHtml() {
   </section>`;
 }
 function render() {
+  const preservedSheet = !sheetFresh && sheetHtml ? document.querySelector(".sheet-back") : null;
+  sheetFresh = false;
   if (FB.user && pendingClaimUid === FB.user.uid) {
     sheetHtml = "";
     $("#app").innerHTML = `<main>${claimHtml()}</main>`;
@@ -4878,11 +4881,13 @@ function render() {
     </div></nav>
     <button type="button" id="to-top" class="to-top" data-action="to-top" aria-label="Ir arriba">↑</button>
     ${sheetHtml}`;
+  if (preservedSheet) { const freshSheet=document.querySelector(".sheet-back"); if(freshSheet) freshSheet.replaceWith(preservedSheet); }
   bindDynamic(data);
 }
 
 /* ---------- Hojas y formularios ---------- */
 function openSheet(title, iconName, inner) {
+  sheetFresh = true;
   sheetHtml = `<div class="sheet-back" role="dialog" aria-label="${esc(title)}">
     <div class="sheet">
       <div class="sheet-head"><h2>${icon(iconName, 26)} ${esc(title)}</h2>
@@ -4948,7 +4953,7 @@ function openMovementForm(preset = {}) {
     .map((m) => `<option value="${m.id}" ${String(linkedInit) === String(m.id) ? "selected" : ""}>${dateLabel(m.date)} · ${esc(m.concept || TYPE_LABEL[m.type])} · ${fmt(m.amountCents, m.currency)}</option>`)
     .join("");
   openSheet(p.id ? "Editar movimiento" : "Nuevo movimiento", movementIcon(type), `
-    <form id="movement-form" class="form" novalidate>
+    <form id="movement-form" class="form" method="post" onsubmit="return false" novalidate>
       ${draft?.amount || draft?.concept ? `<p class="warn-box" style="display:flex;justify-content:space-between">Borrador recuperado.
         <button type="button" class="bold" style="border:0;background:transparent;color:var(--petrol);text-decoration:underline" data-action="discard-draft">Descartar</button></p>` : ""}
       ${field("Tipo", `<select class="input" name="type" aria-label="Tipo de movimiento" id="mov-type">
@@ -5247,7 +5252,7 @@ function openAccountForm(account) {
   const a = account;
   const kind = a?.kind ?? "savings";
   openSheet(a ? `Editar ${a.name}` : "Nueva cuenta", "chest", `
-    <form id="account-form" class="form" novalidate>
+    <form id="account-form" class="form" method="post" onsubmit="return false" novalidate>
       <div class="cols2">
         ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la cuenta" maxlength="60" placeholder="Ej. BDI digital" value="${esc(a?.name ?? "")}">`)}
         ${field("Banco", `<input class="input" name="bank" aria-label="Banco" maxlength="40" placeholder="Qik, Popular…" value="${esc(a?.bank ?? "")}">`)}
@@ -5420,7 +5425,7 @@ function openCategoryForm(category) {
     ? (linkedIncome ? moneyValue(linkedIncome.amountCents) : "")
     : (c ? moneyValue(c.budgetCents) : "");
   openSheet(c ? `Editar ${c.name}` : "Nueva categoría", "tag", `
-    <form id="category-form" class="form" novalidate>
+    <form id="category-form" class="form" method="post" onsubmit="return false" novalidate>
       ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la categoría" maxlength="50" placeholder="Ej. Comida" value="${esc(c?.name ?? "")}">`)}
       <div class="cols2">
         ${field("Tipo", `<select class="input" name="kind" aria-label="Tipo de categoría" id="cat-kind">
@@ -5486,7 +5491,7 @@ function openCategoryDetail(id){
   <button type="button" class="btn-gold btn-block" data-action="edit-category" data-id="${c.id}">Editar límite/categoría</button>`);
 }
 function openResetBlank(){
-  openSheet("Empezar en blanco","shield",`<form id="reset-form" class="form">
+  openSheet("Empezar en blanco","shield",`<form id="reset-form" class="form" method="post" onsubmit="return false">
     <p class="small">Borra <b>todo</b>: movimientos, saldos, cuentas, categorías, presupuestos, recurrentes, metas, préstamos y cashback, en el teléfono y en la nube al sincronizar.</p>
     <button type="button" class="btn-soft" data-action="export-backup">Exportar respaldo primero</button>
     <label class="check"><input type="checkbox" name="exported" required> Ya exporté o no necesito respaldo</label>
@@ -5501,7 +5506,7 @@ function openRecurrentForm(recurrent) {
   const destInit = r?.toAccountId ??
     ((r?.thirdParty || (r && r.type === "transfer" && !r.goalId)) ? "third" : "");
   openSheet(r ? `Editar ${r.name}` : "Nuevo recurrente", "recurrent", `
-    <form id="recurrent-form" class="form" novalidate>
+    <form id="recurrent-form" class="form" method="post" onsubmit="return false" novalidate>
       ${field("Nombre", `<input class="input" name="name" aria-label="Nombre del recurrente" maxlength="70" placeholder="Ej. Internet" value="${esc(r?.name ?? "")}">`)}
       <div class="cols2">
         ${field("Tipo", `<select class="input" name="type" aria-label="Tipo de recurrente">
@@ -5611,7 +5616,7 @@ function openDebtForm(debt) {
   const d = debt;
   const settled = d?.status === "settled";
   openSheet(d ? `Editar ${d.name}` : "Nuevo préstamo/deuda", "loan", `
-    <form id="debt-form" class="form" novalidate>
+    <form id="debt-form" class="form" method="post" onsubmit="return false" novalidate>
       ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la deuda" maxlength="60" placeholder="Ej. préstamo tío" value="${esc(d?.name ?? "")}">`)}
       ${field("Acreedor", `<input class="input" name="creditor" aria-label="Acreedor" maxlength="60" placeholder="Ej. tío" value="${esc(d?.creditor ?? "")}">`)}
       ${field("Estado", `<select class="input" name="status" id="debt-status" aria-label="Estado del préstamo">
@@ -5670,7 +5675,7 @@ function openGoalForm(goal) {
   const data = deriveState(month);
   const g = goal;
   openSheet(g ? `Editar ${g.name}` : "Nueva meta", "target", `
-    <form id="goal-form" class="form" novalidate>
+    <form id="goal-form" class="form" method="post" onsubmit="return false" novalidate>
       ${field("Nombre", `<input class="input" name="name" aria-label="Nombre de la meta" maxlength="60" placeholder="Ej. Viaje" value="${esc(g?.name ?? "")}">`)}
       <div class="cols2">
         ${field("Meta total", `<input class="input" name="target" aria-label="Meta total" inputmode="decimal" placeholder="0.00" value="${g ? moneyValue(g.targetCents) : ""}">`)}
@@ -5922,8 +5927,7 @@ function applyHechizoPreview(preview, sourceKind) {
   hechizo.preview = preview;
   hechizo.rows = preview.rows;
   hechizo.accountId = preview.suggestedAccountId ? String(preview.suggestedAccountId) : "";
-  const cutoff = addDays(data.today, -60);
-  hechizo.asHistory = preview.documentKind === "statement" && Boolean(preview.periodEnd) && preview.periodEnd < cutoff;
+  hechizo.asHistory = preview.documentKind === "statement" && Boolean(preview.periodEnd) && preview.periodEnd < data.today;
   hechizo.error = "";
   hechizo.busy = "";
   renderHechizo();
@@ -6551,6 +6555,7 @@ window.addEventListener("scroll", () => {
   const show = window.scrollY > 720;
   if (b) b.classList.toggle("show", show);
 }, { passive: true });
+document.addEventListener("submit", (e) => { e.preventDefault(); }, true);
 loadLocal();
 void idbLoadQueue();
 const startParams = new URLSearchParams(window.location.search);
